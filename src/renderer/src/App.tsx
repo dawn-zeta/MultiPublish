@@ -41,15 +41,19 @@ import type {
   Platform,
   PublishDraft,
   PublishTask,
+  UpdateCheckSuccess,
 } from "../../shared/types";
-import { platformMap, platforms } from "../../shared/platforms";
+import { builtinPlatforms } from "../../shared/platforms";
+import type { PlatformDefinition } from "../../shared/platforms";
 const { Header, Sider, Content } = Layout;
 type Page = "accounts" | "image" | "video";
-const declareOriginalPlatforms: Platform[] = [
-  "douyin",
-  "xiaohongshu",
-  "weixin",
-];
+const fallbackPlatform = (id: string): PlatformDefinition => ({
+  id,
+  name: id,
+  color: "#94a3b8",
+  homeUrl: "",
+  publishUrl: "",
+});
 const empty: AppData = {
   accounts: [],
   drafts: [],
@@ -73,13 +77,38 @@ function Main() {
     [tabs, setTabs] = useState<string[]>([]),
     [addOpen, setAddOpen] = useState(false),
     [version, setVersion] = useState(""),
+    [platformList, setPlatformList] =
+      useState<PlatformDefinition[]>(builtinPlatforms),
+    [pluginDir, setPluginDir] = useState(""),
+    [pluginErrors, setPluginErrors] = useState<PluginErrorInfo[]>([]),
+    [pluginReloading, setPluginReloading] = useState(false),
+    [checkingUpdate, setCheckingUpdate] = useState(false),
+    [updateInfo, setUpdateInfo] = useState<UpdateCheckSuccess | null>(null),
     host = useRef<HTMLDivElement>(null);
+  const platformMap = useMemo(
+    () =>
+      Object.fromEntries(
+        platformList.map((item) => [item.id, item]),
+      ) as Record<string, PlatformDefinition>,
+    [platformList],
+  );
+  const getPlatform = (id: string): PlatformDefinition =>
+    platformMap[id] ?? fallbackPlatform(id);
+  const syncPlugins = (snapshot: PluginSnapshot) => {
+    setPlatformList(snapshot.platforms);
+    setPluginDir(snapshot.dir);
+    setPluginErrors(snapshot.errors);
+  };
   const refresh = () => window.multiPublish.getData().then(setData);
   useEffect(() => {
     refresh();
     window.multiPublish
       .getVersion()
       .then(setVersion)
+      .catch(() => undefined);
+    window.multiPublish
+      .getPlugins()
+      .then(syncPlugins)
       .catch(() => undefined);
     return window.multiPublish.onDataChanged(refresh);
   }, []);
@@ -142,6 +171,29 @@ function Main() {
     await choose(account);
     message.info("请在平台官方页面扫码登录，登录后将自动读取账号名称");
   }
+  async function checkUpdate() {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const result = await window.multiPublish.checkUpdate();
+      if (!result.ok) {
+        message.error("检查更新失败：" + result.error);
+        return;
+      }
+      if (result.hasUpdate) setUpdateInfo(result);
+      else
+        message.success(
+          "当前已是最新版本 v" + (result.latestVersion || result.currentVersion),
+        );
+    } catch (error) {
+      message.error(
+        "检查更新失败：" +
+          (error instanceof Error ? error.message : String(error)),
+      );
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
   return (
     <Layout className="app">
       <Header className="top">
@@ -167,6 +219,17 @@ function Main() {
             { key: "video", icon: <VideoCameraOutlined />, label: "视频发布" },
           ]}
         />
+        <div className="header-actions">
+          <Button
+            size="small"
+            type="text"
+            icon={<ReloadOutlined />}
+            loading={checkingUpdate}
+            onClick={checkUpdate}
+          >
+            检查更新
+          </Button>
+        </div>
       </Header>
       <Content className="main">
         {page === "accounts" ? (
@@ -184,40 +247,42 @@ function Main() {
                 添加账号
               </Button>
               <div className="account-list">
-                {data.accounts.map((a) => (
-                  <div
-                    className={"account " + (active === a.id ? "active" : "")}
-                    key={a.id}
-                    onClick={() => choose(a)}
-                  >
-                    <span
-                      className="status-dot"
-                      style={{ background: statusColor[a.loginStatus] }}
-                      title={statusText[a.loginStatus]}
-                    />
-                    <i style={{ background: platformMap[a.platform].color }}>
-                      {platformMap[a.platform].name.slice(0, 1)}
-                    </i>
-                    <span>
-                      <b>{a.name}</b>
-                      <small>
-                        {platformMap[a.platform].name} ·{" "}
-                        {statusText[a.loginStatus]}
-                      </small>
-                    </span>
-                    <Button
-                      danger
-                      type="text"
-                      size="small"
-                      icon={<DeleteOutlined />}
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        await closeTab(a.id);
-                        setData(await window.multiPublish.removeAccount(a.id));
-                      }}
-                    />
-                  </div>
-                ))}
+                {data.accounts.map((a) => {
+                  const p = getPlatform(a.platform);
+                  return (
+                    <div
+                      className={"account " + (active === a.id ? "active" : "")}
+                      key={a.id}
+                      onClick={() => choose(a)}
+                    >
+                      <span
+                        className="status-dot"
+                        style={{ background: statusColor[a.loginStatus] }}
+                        title={statusText[a.loginStatus]}
+                      />
+                      <i style={{ background: p.color }}>
+                        {p.name.slice(0, 1)}
+                      </i>
+                      <span>
+                        <b>{a.name}</b>
+                        <small>
+                          {p.name} · {statusText[a.loginStatus]}
+                        </small>
+                      </span>
+                      <Button
+                        danger
+                        type="text"
+                        size="small"
+                        icon={<DeleteOutlined />}
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          await closeTab(a.id);
+                          setData(await window.multiPublish.removeAccount(a.id));
+                        }}
+                      />
+                    </div>
+                  );
+                })}
               </div>
             </Sider>
             <Content className="browser-shell">
@@ -225,7 +290,9 @@ function Main() {
                 <div className="browser-tabs">
                   {tabs.map((id) => {
                     const a = data.accounts.find((x) => x.id === id);
-                    return a ? (
+                    if (!a) return null;
+                    const p = getPlatform(a.platform);
+                    return (
                       <div
                         key={id}
                         className={
@@ -233,10 +300,8 @@ function Main() {
                         }
                         onClick={() => choose(a)}
                       >
-                        <i
-                          style={{ background: platformMap[a.platform].color }}
-                        >
-                          {platformMap[a.platform].name.slice(0, 1)}
+                        <i style={{ background: p.color }}>
+                          {p.name.slice(0, 1)}
                         </i>
                         <span>{a.name}</span>
                         <CloseOutlined
@@ -246,7 +311,7 @@ function Main() {
                           }}
                         />
                       </div>
-                    ) : null;
+                    );
                   })}
                 </div>
               )}
@@ -281,9 +346,9 @@ function Main() {
                     </Space>
                     <span>
                       {
-                        platformMap[
-                          data.accounts.find((a) => a.id === active)!.platform
-                        ].homeUrl
+                        getPlatform(
+                          data.accounts.find((a) => a.id === active)!.platform,
+                        ).homeUrl
                       }
                     </span>
                     <Button
@@ -311,6 +376,7 @@ function Main() {
             type={page === "video" ? "video" : "image_text"}
             data={data}
             setData={setData}
+            platformMap={platformMap}
             openTask={async (task) => {
               setData(await window.multiPublish.openTask(task.id));
               if (!tabs.includes(task.accountId))
@@ -328,25 +394,143 @@ function Main() {
       </Content>
       <Modal
         title="添加账号"
-        width={720}
+        width={760}
         open={addOpen}
-        footer={null}
         onCancel={async () => {
           setAddOpen(false);
           if (active) await window.multiPublish.showBrowser(active);
         }}
+        footer={
+          <div className="plugin-footer">
+            <div className="plugin-footer-info">
+              <Typography.Text
+                type="secondary"
+                ellipsis={{ tooltip: pluginDir }}
+                className="plugin-dir"
+              >
+                插件目录：{pluginDir || "加载中…"}
+              </Typography.Text>
+              {pluginErrors.length > 0 && (
+                <Typography.Text type="danger" className="plugin-errors">
+                  {pluginErrors.length} 个插件未加载：
+                  {pluginErrors
+                    .map((item) => `${item.file}（${item.error}）`)
+                    .join("；")}
+                </Typography.Text>
+              )}
+            </div>
+            <Space>
+              <Button
+                onClick={() =>
+                  window.multiPublish
+                    .openPluginDir()
+                    .catch((error) =>
+                      message.error(
+                        "打开插件目录失败：" +
+                          (error instanceof Error
+                            ? error.message
+                            : String(error)),
+                      ),
+                    )
+                }
+              >
+                打开插件目录
+              </Button>
+              <Button
+                loading={pluginReloading}
+                onClick={async () => {
+                  setPluginReloading(true);
+                  try {
+                    const snapshot = await window.multiPublish.reloadPlugins();
+                    syncPlugins(snapshot);
+                    if (snapshot.errors.length)
+                      message.warning(
+                        `已刷新，共 ${snapshot.platforms.length} 个平台，${snapshot.errors.length} 个插件文件有错误`,
+                      );
+                    else
+                      message.success(
+                        `已刷新，共 ${snapshot.platforms.length} 个平台`,
+                      );
+                  } catch (error) {
+                    message.error(
+                      "刷新插件失败：" +
+                        (error instanceof Error
+                          ? error.message
+                          : String(error)),
+                    );
+                  } finally {
+                    setPluginReloading(false);
+                  }
+                }}
+              >
+                刷新插件列表
+              </Button>
+            </Space>
+          </div>
+        }
       >
         <Typography.Text type="secondary">
-          点击平台后将直接进入官方扫码登录页面
+          点击平台后将直接进入官方扫码登录页面；把插件 JSON 放进插件目录并刷新即可新增平台
         </Typography.Text>
         <div className="platform-picker">
-          {platforms.map((p) => (
+          {platformList.map((p) => (
             <button key={p.id} onClick={() => add(p.id)}>
               <i style={{ background: p.color }}>{p.name.slice(0, 1)}</i>
               <span>{p.name}</span>
+              {p.custom && <em className="plugin-badge">插件</em>}
             </button>
           ))}
         </div>
+      </Modal>
+      <Modal
+        title={`发现新版本 v${updateInfo?.latestVersion ?? ""}`}
+        open={!!updateInfo}
+        onCancel={() => setUpdateInfo(null)}
+        footer={[
+          <Button key="later" onClick={() => setUpdateInfo(null)}>
+            暂不更新
+          </Button>,
+          <Button
+            key="download"
+            type="primary"
+            disabled={!updateInfo?.releaseUrl}
+            onClick={() => {
+              const url = updateInfo?.releaseUrl;
+              if (!url) return;
+              window.multiPublish.openUpdateUrl(url).catch((error) =>
+                message.error(
+                  "打开下载页失败：" +
+                    (error instanceof Error ? error.message : String(error)),
+                ),
+              );
+            }}
+          >
+            打开下载页
+          </Button>,
+        ]}
+      >
+        {updateInfo && (
+          <div className="update-dialog">
+            <p>
+              当前版本 v{updateInfo.currentVersion}，最新版本 v
+              {updateInfo.latestVersion}
+            </p>
+            {updateInfo.downloadUrl && (
+              <p className="update-asset">
+                安装包：{updateInfo.downloadUrl.split("/").pop()}
+                {updateInfo.downloadSize
+                  ? `（${(updateInfo.downloadSize / 1024 / 1024).toFixed(1)} MB）`
+                  : ""}
+              </p>
+            )}
+            {updateInfo.notes && (
+              <pre className="update-notes">{updateInfo.notes}</pre>
+            )}
+            <Typography.Text type="secondary">
+              点击「打开下载页」会在浏览器打开 GitHub Release，下载最新安装包后覆盖安装即可；安装前请先完全退出旧版本。
+            </Typography.Text>
+          </div>
+        )}
       </Modal>
     </Layout>
   );
@@ -355,11 +539,13 @@ function Publish({
   type,
   data,
   setData,
+  platformMap,
   openTask,
 }: {
   type: ContentType;
   data: AppData;
   setData: (d: AppData) => void;
+  platformMap: Record<string, PlatformDefinition>;
   openTask: (task: PublishTask) => Promise<void>;
 }) {
   const [section, setSection] = useState<"compose" | "records">("compose"),
@@ -692,16 +878,17 @@ function Publish({
                       void saveAccountSelection(values as string[])
                     }
                   >
-                    {data.accounts.map((a) => (
-                      <Checkbox value={a.id} key={a.id}>
-                        <i
-                          style={{ background: platformMap[a.platform].color }}
-                        >
-                          {platformMap[a.platform].name.slice(0, 1)}
-                        </i>
-                        {a.name}
-                      </Checkbox>
-                    ))}
+                    {data.accounts.map((a) => {
+                      const p = platformMap[a.platform] ?? fallbackPlatform(a.platform);
+                      return (
+                        <Checkbox value={a.id} key={a.id}>
+                          <i style={{ background: p.color }}>
+                            {p.name.slice(0, 1)}
+                          </i>
+                          {a.name}
+                        </Checkbox>
+                      );
+                    })}
                   </Checkbox.Group>
                 </Form.Item>
               </Form.Item>
@@ -712,14 +899,9 @@ function Publish({
                 {() => {
                   const selected: string[] =
                     form.getFieldValue("accountIds") || [];
-                  const selectedPlatforms = new Set(
-                    data.accounts
-                      .filter((a) => selected.includes(a.id))
-                      .map((a) => a.platform),
-                  );
-                  const showOriginal = declareOriginalPlatforms.some(
-                    (platform) => selectedPlatforms.has(platform),
-                  );
+                  const showOriginal = data.accounts
+                    .filter((a) => selected.includes(a.id))
+                    .some((a) => platformMap[a.platform]?.declareOriginal);
                   if (!showOriginal) return null;
                   return (
                     <Form.Item label="发布选项">
@@ -737,7 +919,7 @@ function Publish({
                             type="secondary"
                             style={{ marginLeft: 8 }}
                           >
-                            勾选后在抖音、小红书、视频号发布时自动声明原创
+                            勾选后在支持原创声明的平台（如抖音、小红书、视频号）发布时自动声明原创
                           </Typography.Text>
                         </div>
                       )}
@@ -809,6 +991,7 @@ function Publish({
             type={type}
             data={data}
             setData={setData}
+            platformMap={platformMap}
             openTask={openTask}
           />
         )}
@@ -820,11 +1003,13 @@ function PublishRecords({
   type,
   data,
   setData,
+  platformMap,
   openTask,
 }: {
   type: ContentType;
   data: AppData;
   setData: (d: AppData) => void;
+  platformMap: Record<string, PlatformDefinition>;
   openTask: (task: PublishTask) => Promise<void>;
 }) {
   const [detail, setDetail] = useState<PublishDraft>(),
@@ -879,7 +1064,11 @@ function PublishRecords({
       width: 180,
       render: (_: unknown, t: PublishTask) => {
         const a = data.accounts.find((x) => x.id === t.accountId);
-        return a ? platformMap[a.platform].name + " · " + a.name : "账号已删除";
+        return a
+          ? (platformMap[a.platform] ?? fallbackPlatform(a.platform)).name +
+              " · " +
+              a.name
+          : "账号已删除";
       },
     },
     {

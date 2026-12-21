@@ -1,5 +1,6 @@
 import { app } from "electron";
 import { PersistentJsonStore } from "./persistent-store";
+import { PLUGIN_ID_PATTERN } from "./plugin-config";
 import type {
   Account,
   AccountSelections,
@@ -16,15 +17,6 @@ const empty: AppData = {
   tasks: [],
   accountSelections: {},
 };
-const platforms = new Set([
-  "douyin",
-  "kuaishou",
-  "xiaohongshu",
-  "toutiao",
-  "weixin",
-  "bilibili",
-  "qqmedia",
-]);
 const statuses = new Set(["checking", "logged_in", "logged_out"]);
 const taskStatuses = new Set([
   "pending",
@@ -59,16 +51,18 @@ function parseAppData(value: unknown): AppData {
     throw new Error("应用数据结构无效");
   }
   const accounts = records(value.accounts, "账号").map((account) => {
+    const platform = account.platform;
     if (
       !isString(account.id) ||
-      !platforms.has(String(account.platform)) ||
+      !isString(platform) ||
+      !PLUGIN_ID_PATTERN.test(platform) ||
       !isString(account.name)
     )
       throw new Error("账号记录无效");
     return {
       ...account,
       id: account.id as string,
-      platform: account.platform as Account["platform"],
+      platform: platform as Account["platform"],
       name: account.name as string,
       createdAt: isString(account.createdAt)
         ? account.createdAt
@@ -122,11 +116,13 @@ function parseAppData(value: unknown): AppData {
     };
   }) as PublishDraft[];
   const tasks = records(value.tasks, "任务").map((task) => {
+    const platform = task.platform;
     if (
       !isString(task.id) ||
       !isString(task.draftId) ||
       !isString(task.accountId) ||
-      !platforms.has(String(task.platform)) ||
+      !isString(platform) ||
+      !PLUGIN_ID_PATTERN.test(platform) ||
       !isString(task.title)
     )
       throw new Error("任务记录无效");
@@ -135,7 +131,7 @@ function parseAppData(value: unknown): AppData {
       id: task.id as string,
       draftId: task.draftId as string,
       accountId: task.accountId as string,
-      platform: task.platform as Account["platform"],
+      platform: platform as Account["platform"],
       title: task.title as string,
       status: taskStatuses.has(String(task.status))
         ? (task.status as PublishTask["status"])

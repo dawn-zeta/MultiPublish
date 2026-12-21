@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, WebContentsView } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, shell, WebContentsView } from "electron";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -8,9 +8,18 @@ import { promisify } from "node:util";
 import ffmpegStatic from "ffmpeg-static";
 import { resolveFfmpegBinary } from "./ffmpeg";
 import { JsonStore } from "./store";
+import { parseReleasePayload, UPDATE_API_URL } from "./update-checker";
 import { BrowserManager, chromeUserAgent } from "./browser-manager";
 import { attachWindowDiagnostics } from "./runtime-guard";
-import { platformMap } from "../shared/platforms";
+import {
+  ensurePluginDir,
+  getPluginDir,
+  getPluginErrors,
+  getPlatformDefinition,
+  listPlatformDefinitions,
+  loadPlugins,
+  reloadPlugins,
+} from "./plugin-registry";
 import type {
   AccountInput,
   BrowserBounds,
@@ -342,7 +351,7 @@ async function runInspectSelfTest() {
           ? "https://creator.douyin.com/creator-micro/content/manage"
           : account.platform === "weixin"
             ? "https://channels.weixin.qq.com/platform/post/list"
-          : platformMap[account.platform].homeUrl;
+          : (getPlatformDefinition(account.platform)?.homeUrl ?? "");
     await wc.loadURL(inspectUrl).catch((error) => {
       if (!/ERR_ABORTED/.test(String(error))) throw error;
     });
@@ -674,25 +683,87 @@ function ipc() {
   };
   ipcMain.handle("data:get", () => store.get());
   ipcMain.handle("app:version", () => app.getVersion());
+  ipcMain.handle("app:checkUpdate", async () => {
+    const currentVersion = app.getVersion();
+    const checkedAt = new Date().toISOString();
+    const apiUrl = process.env.MULTIPUBLISH_UPDATE_API_URL || UPDATE_API_URL;
+    try {
+      let timer: NodeJS.Timeout | undefined;
+      const request = net.fetch(apiUrl, {
+        headers: {
+          Accept: "application/vnd.github+json",
+          "User-Agent": "MultiPublish/" + currentVersion,
+        },
+      });
+      // 超时先返回时避免底层请求的拒绝变成未处理异常
+      request.catch(() => undefined);
+      const response = await Promise.race([
+        request,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("检查更新超时（15 秒），请检查网络后重试")),
+            15000,
+          );
+        }),
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+      if (!response.ok) {
+        throw new Error(
+          response.status === 404
+            ? "仓库还没有发布任何 Release"
+            : `GitHub 返回状态码 ${response.status}，请稍后重试`,
+        );
+      }
+      return parseReleasePayload(await response.json(), currentVersion);
+    } catch (error) {
+      let message = error instanceof Error ? error.message : String(error);
+      if (/ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_TIMED_OUT|ERR_INTERNET_DISCONNECTED|ERR_PROXY/i.test(message))
+        message = "无法连接 GitHub（" + message + "），请检查网络后重试";
+      return {
+        ok: false as const,
+        currentVersion,
+        error: message,
+        checkedAt,
+      };
+    }
+  });
+  ipcMain.handle("app:openUpdateUrl", async (_e, rawUrl: string) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(String(rawUrl));
+    } catch {
+      throw new Error("更新地址无效");
+    }
+    if (
+      parsed.protocol !== "https:" ||
+      !(parsed.hostname === "github.com" || parsed.hostname.endsWith(".github.com"))
+    )
+      throw new Error("只允许打开 GitHub 的发布页地址");
+    await shell.openExternal(parsed.toString());
+  });
   ipcMain.handle("data:recovery", () => store.getRecovery());
+  ipcMain.handle("plugins:list", () => ({
+    dir: getPluginDir(),
+    platforms: listPlatformDefinitions(),
+    errors: getPluginErrors(),
+  }));
+  ipcMain.handle("plugins:reload", () => reloadPlugins());
+  ipcMain.handle("plugins:open-dir", async () => {
+    const dir = await ensurePluginDir();
+    const error = await shell.openPath(dir);
+    if (error) throw new Error("打开插件目录失败：" + error);
+  });
   ipcMain.handle("browser:close", (_e, id: string) => browsers?.close(id));
   ipcMain.handle("account:add", (_e, input: AccountInput) =>
     store.update((d) => {
+      const definition = getPlatformDefinition(input.platform);
+      if (!definition)
+        throw new Error("未知平台或插件未安装：" + input.platform);
       d.accounts.push({
         id: randomUUID(),
-        platform: input.platform,
-        name:
-          (
-            {
-              douyin: "抖音",
-              kuaishou: "快手",
-              xiaohongshu: "小红书",
-              toutiao: "头条号",
-              weixin: "视频号",
-              bilibili: "哔哩哔哩",
-              qqmedia: "企鹅号",
-            } as const
-          )[input.platform] + "账号",
+        platform: definition.id,
+        name: definition.name + "账号",
         loginStatus: "checking",
         createdAt: new Date().toISOString(),
       });
@@ -875,6 +946,7 @@ else
   });
 app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
+  await loadPlugins();
   if (await runCoverSelfTest()) return;
   const recovery = await store.load();
   if (recovery.warning) console.warn(recovery.warning);

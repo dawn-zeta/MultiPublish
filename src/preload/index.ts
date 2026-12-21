@@ -10,6 +10,11 @@ contextBridge.exposeInMainWorld("multiPublish", {
   getData: () => ipcRenderer.invoke("data:get"),
   getVersion: () => ipcRenderer.invoke("app:version"),
   getRecovery: () => ipcRenderer.invoke("data:recovery"),
+  checkUpdate: () => ipcRenderer.invoke("app:checkUpdate"),
+  openUpdateUrl: (url: string) => ipcRenderer.invoke("app:openUpdateUrl", url),
+  getPlugins: () => ipcRenderer.invoke("plugins:list"),
+  reloadPlugins: () => ipcRenderer.invoke("plugins:reload"),
+  openPluginDir: () => ipcRenderer.invoke("plugins:open-dir"),
   addAccount: (x: AccountInput) => ipcRenderer.invoke("account:add", x),
   removeAccount: (id: string) => ipcRenderer.invoke("account:remove", id),
   setAccountSelection: (type: ContentType, accountIds: string[]) =>

@@ -11,3 +11,6 @@
 .failure-message{display:block;white-space:normal;word-break:break-word;line-height:1.6}.ant-modal .ant-table-cell{vertical-align:top}
 
 .app-version{margin-left:6px;padding:1px 7px;border-radius:10px;background:#eef2fb;color:#5a6a86;font-size:12px;font-style:normal;font-weight:600;letter-spacing:.3px;line-height:18px}
+
+.plugin-footer{display:flex;align-items:center;justify-content:space-between;gap:16px;text-align:left}.plugin-footer-info{display:flex;flex-direction:column;min-width:0;flex:1;gap:2px}.plugin-dir{display:block;max-width:430px;font-size:12px}.plugin-errors{font-size:12px;white-space:normal;word-break:break-word}.platform-picker button{position:relative}.plugin-badge{margin-left:auto;padding:1px 7px;border-radius:9px;background:#eef4ff;color:#246bfd;font-size:12px;font-style:normal;font-weight:600;flex:none}
+.header-actions{margin-left:auto;display:flex;align-items:center;flex:none}.update-dialog p{margin:0 0 8px}.update-asset{color:#5a6a86;font-size:13px;word-break:break-all}.update-notes{white-space:pre-wrap;word-break:break-word;max-height:240px;overflow:auto;background:#f6f8fb;border:1px solid #e8edf5;border-radius:8px;padding:12px;margin:12px 0;font-family:inherit;font-size:13px;line-height:1.6}

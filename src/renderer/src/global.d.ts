@@ -4,8 +4,19 @@ import type {
   BrowserBounds,
   ContentType,
   PublishDraft,
+  UpdateCheckResult,
 } from "../../shared/types";
+import type { PlatformDefinition } from "../../shared/platforms";
 declare global {
+  interface PluginErrorInfo {
+    file: string;
+    error: string;
+  }
+  interface PluginSnapshot {
+    dir: string;
+    platforms: PlatformDefinition[];
+    errors: PluginErrorInfo[];
+  }
   interface Window {
     multiPublish: {
       getData(): Promise<AppData>;
@@ -15,6 +26,11 @@ declare global {
         source: "primary" | "backup" | "temporary" | "empty";
         warning?: string;
       }>;
+      getPlugins(): Promise<PluginSnapshot>;
+      reloadPlugins(): Promise<PluginSnapshot>;
+      openPluginDir(): Promise<void>;
+      checkUpdate(): Promise<UpdateCheckResult>;
+      openUpdateUrl(url: string): Promise<void>;
       addAccount(x: AccountInput): Promise<AppData>;
       removeAccount(id: string): Promise<AppData>;
       setAccountSelection(

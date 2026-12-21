@@ -1,4 +1,4 @@
-export type Platform =
+export type BuiltinPlatform =
   | "douyin"
   | "kuaishou"
   | "xiaohongshu"
@@ -6,6 +6,8 @@ export type Platform =
   | "weixin"
   | "bilibili"
   | "qqmedia";
+/** 平台 ID：内置平台为固定枚举值，自定义插件平台为插件清单中的任意合法 id */
+export type Platform = BuiltinPlatform | (string & {});
 export type LoginStatus = "checking" | "logged_in" | "logged_out";
 export interface Account {
   id: string;
@@ -70,3 +72,22 @@ export interface BrowserBounds {
   width: number;
   height: number;
 }
+export interface UpdateCheckSuccess {
+  ok: true;
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  downloadUrl?: string;
+  downloadSize?: number;
+  notes: string;
+  publishedAt?: string;
+  checkedAt: string;
+}
+export interface UpdateCheckFailure {
+  ok: false;
+  currentVersion: string;
+  error: string;
+  checkedAt: string;
+}
+export type UpdateCheckResult = UpdateCheckSuccess | UpdateCheckFailure;

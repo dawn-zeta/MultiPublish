@@ -10,6 +10,9 @@ import type {
 } from "../shared/types";
 import { platformMap } from "../shared/platforms";
 import { backendTitleCandidates, publishUploadTimeout } from "./publish-verification";
+import { evaluatePluginLogin, runPluginRecipe } from "./plugin-engine";
+import type { PlatformPluginConfig } from "./plugin-config";
+import { getConfigPlugin, getPlatformDefinition } from "./plugin-registry";
 type AccountUpdate = { name?: string; loginStatus?: LoginStatus };
 type PublishProgress = (status: TaskStatus, message: string) => Promise<void>;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -278,7 +281,14 @@ export class BrowserManager {
           ),
         );
     }
-    const p = platformMap[account.platform];
+    const p =
+      getPlatformDefinition(account.platform) ?? platformMap[account.platform];
+    if (!p) {
+      void writeBrowserLog(
+        "show-unknown-platform account=" + account.id + " platform=" + account.platform,
+      );
+      return;
+    }
     void writeBrowserLog(
       `show account=${account.id} target=${target} current=${view.webContents.getURL()}`,
     );
@@ -350,6 +360,19 @@ export class BrowserManager {
     draft: PublishDraft,
     progress: PublishProgress,
   ) {
+    const configPlugin = getConfigPlugin(account.platform);
+    if (configPlugin)
+      return this.autoPublishByConfigPlugin(
+        account,
+        draft,
+        progress,
+        configPlugin,
+      );
+    if (!platformMap[account.platform])
+      return {
+        status: "failed" as const,
+        message: "平台插件未安装或已失效：" + account.platform,
+      };
     // 先把任务从"等待自动发布"推进到可见状态：后续任何卡点都会在界面上
     // 反映出停在哪一步，而不是永远停在 pending。
     await progress(
@@ -2545,7 +2568,7 @@ export class BrowserManager {
         // 没成功（2026-11-26 08:26 批实证：0 个分片 POST，点击发布后
         // toast 连发 5 条「xxx.mp4上传失败，重新上传」），此时必须立即
         // 报真实原因，不能再走下去让验真环节报一个含糊的失败
-        if (douyinToasts.some((t) => /上传失败/.test(t)))
+        if (douyinToasts.some((t: string) => /上传失败/.test(t)))
           throw new Error(
             "抖音视频上传失败（平台提示「上传失败，重新上传」），上传通道未成功，多为网络波动；请检查网络后点重新发布重试",
           );
@@ -3110,6 +3133,126 @@ export class BrowserManager {
       this.douyinPublishPosted.delete(wc.id);
       if (xhsNetworkListener)
         wc.debugger.removeListener("message", xhsNetworkListener);
+      this.automationWindows.delete(account.id);
+      await this.flushAccountSession(account.id, "publish-finished");
+      if (!automationWindow.isDestroyed()) automationWindow.destroy();
+    }
+  }
+  /** 执行用户插件目录中的 JSON 配置插件：打开发布页后交给通用配方引擎 */
+  private async autoPublishByConfigPlugin(
+    account: Account,
+    draft: PublishDraft,
+    progress: PublishProgress,
+    plugin: PlatformPluginConfig,
+  ) {
+    const log = async (message: string) => {
+      await writeBrowserLog(`plugin[${plugin.id}] ${message}`);
+    };
+    await progress("opening", "正在准备" + plugin.name + "发布任务…");
+    if (draft.scheduledAt)
+      return {
+        status: "failed" as const,
+        message:
+          "[" +
+          plugin.name +
+          "] 自定义插件暂不支持定时发布，请取消定时时间后重新发布",
+      };
+    if (draft.type === "video") {
+      const videoPath = draft.mediaPaths[0];
+      if (!videoPath)
+        return { status: "failed" as const, message: "草稿没有选择视频文件" };
+      const videoStat = await fs.stat(videoPath).catch(() => undefined);
+      if (!videoStat?.isFile() || videoStat.size < 1024)
+        return {
+          status: "failed" as const,
+          message: "视频文件不存在或为空：" + videoPath,
+        };
+    }
+    const automationWindow = new BrowserWindow({
+      show: false,
+      skipTaskbar: true,
+      autoHideMenuBar: true,
+      title: "MultiPublish",
+      x: -10000,
+      y: -10000,
+      width: 1280,
+      height: 900,
+      webPreferences: {
+        session: this.accountSession(account.id),
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        backgroundThrottling: false,
+      },
+    });
+    automationWindow.setOpacity(0.01);
+    if (process.env.MULTIPUBLISH_PUBLISH_WINDOW_VISIBLE === "1") {
+      const area = screen.getPrimaryDisplay().workAreaSize;
+      const w = Math.min(1280, area.width - 40);
+      const h = Math.min(900, area.height - 40);
+      automationWindow.setBounds({
+        x: Math.max(0, Math.round((area.width - w) / 2)),
+        y: Math.max(0, Math.round((area.height - h) / 2)),
+        width: w,
+        height: h,
+      });
+      automationWindow.setOpacity(1);
+    }
+    automationWindow.showInactive();
+    this.automationWindows.set(account.id, automationWindow);
+    const wc = automationWindow.webContents;
+    wc.setUserAgent(chromeUserAgent);
+    wc.setAudioMuted(true);
+    try {
+      await progress("opening", "正在进入" + plugin.name + "发布页面");
+      for (let loadAttempt = 1; loadAttempt <= 3; loadAttempt++) {
+        const loadError = await wc
+          .loadURL(plugin.publishUrl)
+          .then(() => undefined)
+          .catch((error) => {
+            const message = String(error);
+            void writeBrowserLog(
+              "plugin-load-error account=" +
+                account.id +
+                " url=" +
+                wc.getURL() +
+                " error=" +
+                message,
+            );
+            if (/ERR_ABORTED/.test(message)) return undefined;
+            return error;
+          });
+        if (!loadError) break;
+        const transient =
+          /ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_NETWORK_CHANGED|ERR_TIMED_OUT|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED|ERR_HTTP2_PROTOCOL_ERROR/.test(
+            String(loadError),
+          );
+        if (!transient || loadAttempt >= 3) throw loadError;
+        await log("load-retry account=" + account.id + " attempt=" + loadAttempt);
+        await sleep(5000);
+      }
+      await log(
+        `recipe-start account=${account.id} steps=${plugin.publish.steps.length}`,
+      );
+      const result = await runPluginRecipe(wc, plugin, draft, progress, log);
+      await log(`recipe-done account=${account.id} status=${result.status}`);
+      return result;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const evidence = await this.captureFailure(wc, account.platform).catch(
+        () => undefined,
+      );
+      await log("recipe-failed account=" + account.id + " reason=" + reason);
+      return {
+        status: "failed" as const,
+        message:
+          "[" +
+          plugin.name +
+          "] " +
+          reason +
+          (evidence ? "；现场截图：" + evidence : ""),
+      };
+    } finally {
       this.automationWindows.delete(account.id);
       await this.flushAccountSession(account.id, "publish-finished");
       if (!automationWindow.isDestroyed()) automationWindow.destroy();
@@ -7147,6 +7290,8 @@ export class BrowserManager {
     // 记录账号当前所在的小红书店点，后续导航沿用该域名。
     if (account.platform === "xiaohongshu")
       this.xhsOrigins.set(account.id, xhsOriginFromUrl(url));
+    const configPlugin = getConfigPlugin(account.platform);
+    if (configPlugin) return evaluatePluginLogin(wc, configPlugin);
     try {
       const result = await wc.executeJavaScript(
         "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const bodyText=document.body?.innerText||'';const text=bodyText.slice(0,12000);const selectors=['[class*=user-name]','[class*=username]','[class*=nickname]','[class*=account-name]','[class*=userName]','[class*=nickName]'];let name='';for(const selector of selectors){const node=[...document.querySelectorAll(selector)].find(visible);const value=node?.textContent?.trim();if(value&&value.length>1&&value.length<40){name=value;break}}const loginRoots=[...document.querySelectorAll('main#login-form,.login-box-container,[class*=login-box],[class*=login-container],[class*=qrcode],[class*=qr-code]')].filter(visible);const visibleLogin=loginRoots.length>0||[...document.querySelectorAll('img[alt*=qrcode i],img[src*=qrcode i]')].some(visible);const loginText=/扫码登录|手机号登录|验证码登录|QQ登录|微信登录|APP扫一扫登录/.test(text);return{name,visibleLogin,loginText,text}})()",
@@ -7343,12 +7488,17 @@ export class BrowserManager {
     if (action === "back" && wc.canGoBack()) wc.goBack();
     if (action === "forward" && wc.canGoForward()) wc.goForward();
     if (action === "reload") wc.reload();
-    if (action === "home" && account)
-      wc.loadURL(
-        account.platform === "xiaohongshu"
-          ? this.xhsUrl(account, "/")
-          : platformMap[account.platform].homeUrl,
-      );
+    if (action === "home" && account) {
+      const definition =
+        getPlatformDefinition(account.platform) ??
+        platformMap[account.platform];
+      if (definition)
+        wc.loadURL(
+          account.platform === "xiaohongshu"
+            ? this.xhsUrl(account, "/")
+            : definition.homeUrl,
+        );
+    }
   }
   async remove(id: string) {
     await this.close(id);
