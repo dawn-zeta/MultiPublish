@@ -1,12 +1,17 @@
 import { app } from "electron";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { builtinPlatforms, builtinPlatformIds } from "../shared/platforms";
+import { builtinPlatformIds } from "../shared/platforms";
 import type { PlatformDefinition } from "../shared/platforms";
 import {
   parsePluginConfig,
   type PlatformPluginConfig,
 } from "./plugin-config";
+import {
+  getBuiltinPlugin,
+  listBuiltinPlatformDefinitions,
+} from "./platforms/index.ts";
+import type { BuiltinPlatformPlugin } from "./platforms/types.ts";
 
 export interface PluginLoadError {
   file: string;
@@ -23,7 +28,7 @@ interface RegistryState {
 const state: RegistryState = {
   loaded: false,
   configs: new Map(),
-  definitions: [...builtinPlatforms],
+  definitions: listBuiltinPlatformDefinitions(),
   errors: [],
 };
 
@@ -88,7 +93,7 @@ async function readPlugins(): Promise<void> {
     state.configs.set(parsed.plugin.id, parsed.plugin);
   }
   state.definitions = [
-    ...builtinPlatforms,
+    ...listBuiltinPlatformDefinitions(),
     ...[...state.configs.values()].map(toDefinition),
   ];
   state.loaded = true;
@@ -132,6 +137,26 @@ export function isConfigPlugin(id: string): boolean {
 
 export function getConfigPlugin(id: string): PlatformPluginConfig | undefined {
   return state.configs.get(id);
+}
+
+export function getBuiltinPlatformPlugin(
+  id: string,
+): BuiltinPlatformPlugin | undefined {
+  return getBuiltinPlugin(id);
+}
+
+export type ResolvedPlatformPlugin =
+  | { kind: "builtin"; plugin: BuiltinPlatformPlugin }
+  | { kind: "config"; plugin: PlatformPluginConfig };
+
+export function getPlatformPlugin(
+  id: string,
+): ResolvedPlatformPlugin | undefined {
+  const builtin = getBuiltinPlugin(id);
+  if (builtin) return { kind: "builtin", plugin: builtin };
+  const config = state.configs.get(id);
+  if (config) return { kind: "config", plugin: config };
+  return undefined;
 }
 
 export function listPlatformDefinitions(): PlatformDefinition[] {

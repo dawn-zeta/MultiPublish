@@ -8,7 +8,12 @@ import { promisify } from "node:util";
 import ffmpegStatic from "ffmpeg-static";
 import { resolveFfmpegBinary } from "./ffmpeg";
 import { JsonStore } from "./store";
-import { parseReleasePayload, UPDATE_API_URL } from "./update-checker";
+import {
+  parseReleaseFeed,
+  parseReleasePayload,
+  UPDATE_API_URL,
+  UPDATE_FEED_URL,
+} from "./update-checker";
 import { BrowserManager, chromeUserAgent } from "./browser-manager";
 import { attachWindowDiagnostics } from "./runtime-guard";
 import {
@@ -25,6 +30,7 @@ import type {
   BrowserBounds,
   PublishDraft,
   PublishTask,
+  UpdateCheckSuccess,
 } from "../shared/types";
 const dir = path.dirname(fileURLToPath(import.meta.url));
 if (process.env.MULTIPUBLISH_USER_DATA_DIR)
@@ -686,36 +692,91 @@ function ipc() {
   ipcMain.handle("app:checkUpdate", async () => {
     const currentVersion = app.getVersion();
     const checkedAt = new Date().toISOString();
+    const feedUrl = process.env.MULTIPUBLISH_UPDATE_FEED_URL || UPDATE_FEED_URL;
     const apiUrl = process.env.MULTIPUBLISH_UPDATE_API_URL || UPDATE_API_URL;
-    try {
+    const userAgent = "MultiPublish/" + currentVersion;
+    const fetchWithTimeout = async (
+      url: string,
+      init: RequestInit,
+      timeoutMs = 15000,
+    ) => {
       let timer: NodeJS.Timeout | undefined;
-      const request = net.fetch(apiUrl, {
-        headers: {
-          Accept: "application/vnd.github+json",
-          "User-Agent": "MultiPublish/" + currentVersion,
-        },
-      });
+      const request = net.fetch(url, init);
       // 超时先返回时避免底层请求的拒绝变成未处理异常
       request.catch(() => undefined);
-      const response = await Promise.race([
+      return Promise.race([
         request,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => reject(new Error("检查更新超时（15 秒），请检查网络后重试")),
-            15000,
+            () =>
+              reject(
+                new Error(
+                  `检查更新超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络后重试`,
+                ),
+              ),
+            timeoutMs,
           );
         }),
       ]).finally(() => {
         if (timer) clearTimeout(timer);
       });
-      if (!response.ok) {
-        throw new Error(
-          response.status === 404
-            ? "仓库还没有发布任何 Release"
-            : `GitHub 返回状态码 ${response.status}，请稍后重试`,
-        );
+    };
+    try {
+      let result: UpdateCheckSuccess | undefined;
+      try {
+        const response = await fetchWithTimeout(feedUrl, {
+          headers: {
+            Accept: "application/atom+xml, application/xml;q=0.9, */*;q=0.8",
+            "User-Agent": userAgent,
+          },
+        });
+        if (!response.ok) {
+          throw new Error(
+            response.status === 404
+              ? "仓库还没有发布任何 Release"
+              : `GitHub 返回状态码 ${response.status}，请稍后重试`,
+          );
+        }
+        result = parseReleaseFeed(await response.text(), currentVersion);
+      } catch (feedError) {
+        // 订阅源失败时回退到 REST API（未认证接口有每小时 60 次限流）
+        try {
+          const response = await fetchWithTimeout(apiUrl, {
+            headers: {
+              Accept: "application/vnd.github+json",
+              "User-Agent": userAgent,
+            },
+          });
+          if (!response.ok) {
+            throw new Error(
+              response.status === 403
+                ? "GitHub 接口访问受限（403，未认证接口限流），请稍后重试"
+                : response.status === 404
+                  ? "仓库还没有发布任何 Release"
+                  : `GitHub 返回状态码 ${response.status}，请稍后重试`,
+            );
+          }
+          result = parseReleasePayload(await response.json(), currentVersion);
+        } catch (apiError) {
+          throw feedError instanceof Error ? feedError : apiError;
+        }
       }
-      return parseReleasePayload(await response.json(), currentVersion);
+      if (result.hasUpdate && result.downloadUrl) {
+        try {
+          const head = await fetchWithTimeout(
+            result.downloadUrl,
+            { method: "HEAD", headers: { "User-Agent": userAgent } },
+            8000,
+          );
+          const length = Number(head.headers.get("content-length") || 0);
+          if (head.ok && Number.isFinite(length) && length > 0) {
+            result = { ...result, downloadSize: Math.round(length) };
+          }
+        } catch {
+          // 拿不到安装包大小时省略展示，不影响更新提示
+        }
+      }
+      return result;
     } catch (error) {
       let message = error instanceof Error ? error.message : String(error);
       if (/ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_TIMED_OUT|ERR_INTERNET_DISCONNECTED|ERR_PROXY/i.test(message))

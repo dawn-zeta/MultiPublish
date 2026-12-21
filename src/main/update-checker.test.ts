@@ -3,8 +3,10 @@ import test from "node:test";
 import {
   compareVersions,
   normalizeVersion,
+  parseReleaseFeed,
   parseReleasePayload,
   UPDATE_API_URL,
+  UPDATE_FEED_URL,
   UPDATE_REPO,
 } from "./update-checker.ts";
 
@@ -120,7 +122,84 @@ test("rejects invalid payloads and ignores non-https download links", () => {
 test("update feed points at the fork repository latest release", () => {
   assert.equal(UPDATE_REPO, "dawn-zeta/MultiPublish");
   assert.equal(
+    UPDATE_FEED_URL,
+    "https://github.com/dawn-zeta/MultiPublish/releases.atom",
+  );
+  assert.equal(
     UPDATE_API_URL,
     "https://api.github.com/repos/dawn-zeta/MultiPublish/releases/latest",
+  );
+});
+
+const releaseFeed = (body: string, tag = "v0.2.0") => `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from MultiPublish</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/1505481266/${tag}</id>
+    <updated>2026-12-21T14:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/dawn-zeta/MultiPublish/releases/tag/${tag}"/>
+    <title>${tag}</title>
+    <content type="html">${body}</content>
+  </entry>
+</feed>`;
+
+test("parses Atom feed release into update result", () => {
+  const result = parseReleaseFeed(
+    releaseFeed(
+      "&lt;h1&gt;MultiPublish v0.2.0&lt;/h1&gt;\n" +
+        "&lt;h2&gt;新增&lt;/h2&gt;\n" +
+        "&lt;ul&gt;&lt;li&gt;检查更新改用 Atom 订阅&lt;/li&gt;&lt;li&gt;修复 403 &amp;amp; 限流&lt;/li&gt;&lt;/ul&gt;",
+    ),
+    "0.1.67",
+    new Date("2026-12-21T13:00:00Z"),
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.hasUpdate, true);
+  assert.equal(result.latestVersion, "0.2.0");
+  assert.equal(
+    result.releaseUrl,
+    "https://github.com/dawn-zeta/MultiPublish/releases/tag/v0.2.0",
+  );
+  assert.equal(
+    result.downloadUrl,
+    "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-Setup-0.2.0.exe",
+  );
+  assert.match(result.notes, /MultiPublish v0\.2\.0/);
+  assert.match(result.notes, /- 检查更新改用 Atom 订阅/);
+  assert.match(result.notes, /修复 403 & 限流/);
+  assert.doesNotMatch(result.notes, /<[a-z]/i);
+  assert.equal(result.publishedAt, "2026-12-21T14:00:00Z");
+  assert.equal(result.checkedAt, "2026-12-21T13:00:00.000Z");
+});
+
+test("Atom feed skips prereleases and handles up-to-date versions", () => {
+  const feed = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/dawn-zeta/MultiPublish/releases/tag/v0.2.1-beta.1"/>
+    <title>v0.2.1-beta.1</title>
+    <content type="html">beta</content>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/dawn-zeta/MultiPublish/releases/tag/v0.2.0"/>
+    <title>v0.2.0</title>
+    <content type="html">stable</content>
+  </entry>
+</feed>`;
+  const result = parseReleaseFeed(feed, "0.2.0");
+  assert.equal(result.latestVersion, "0.2.0");
+  assert.equal(result.hasUpdate, false);
+});
+
+test("Atom feed rejects invalid or empty feeds", () => {
+  assert.throws(() => parseReleaseFeed("", "0.1.67"), /格式无效/);
+  assert.throws(() => parseReleaseFeed("<html></html>", "0.1.67"), /格式无效/);
+  assert.throws(
+    () =>
+      parseReleaseFeed(
+        `<feed xmlns="http://www.w3.org/2005/Atom"></feed>`,
+        "0.1.67",
+      ),
+    /还没有发布/,
   );
 });

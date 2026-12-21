@@ -12,10 +12,22 @@ import { platformMap } from "../shared/platforms";
 import { backendTitleCandidates, publishUploadTimeout } from "./publish-verification";
 import { evaluatePluginLogin, runPluginRecipe } from "./plugin-engine";
 import type { PlatformPluginConfig } from "./plugin-config";
-import { getConfigPlugin, getPlatformDefinition } from "./plugin-registry";
+import { getConfigPlugin, getBuiltinPlatformPlugin, getPlatformDefinition } from "./plugin-registry";
+import { sleep } from "./platforms/utils.ts";
+import {
+  extractWeixinPostListTitles,
+  redactWeixinDiagnostic,
+  weixinPostListRecorder,
+  writeBrowserLog,
+  xhsOriginFromUrl,
+  XHS_PUBLISH_PATH,
+} from "./platforms/index.ts";
+import type {
+  PlatformFileHost,
+  PlatformUploadHost,
+} from "./platforms/index.ts";
 type AccountUpdate = { name?: string; loginStatus?: LoginStatus };
 type PublishProgress = (status: TaskStatus, message: string) => Promise<void>;
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * CDP 调用超时护栏：Electron 的 debugger 命令在页面未就绪时可能永不返回，
  * 挂起会让整个发布任务卡死（2026-10-26 抖音任务卡在"等待自动发布"实证）。
@@ -41,66 +53,8 @@ const cdpWithTimeout = async <T>(
     if (timer) clearTimeout(timer);
   }
 };
-const writeBrowserLog = async (message: string) => {
-  const line = `[${new Date().toISOString()}] ${message}\n`;
-  await fs
-    .appendFile(
-      path.join(app.getPath("logs"), "multipublish-browser.log"),
-      line,
-    )
-    .catch(() => undefined);
-};
-const redactWeixinDiagnostic = (value: unknown, limit = 16000) =>
-  String(value ?? "")
-    .replace(
-      /((?:cookie|sessionid|token|findertoken|encfilekey|authkey)["']?\s*[:=]\s*["']?)[^"'&\s,}]+/gi,
-      "$1[redacted]",
-    )
-    .replace(/([?&](?:token|findertoken|encfilekey)=)[^&\s]+/gi, "$1[redacted]")
-    .slice(0, limit);
 export const chromeUserAgent =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
-// 小红书创作平台按访问地域分为国内站与海外站：
-// 国内用户停留在 creator.xiaohongshu.com，海外用户会被平台自动跳转到 creator.rednote.com。
-// 导航时沿用当前会话所在的域名，避免把用户强制推到另一个地域的站点。
-const XHS_ORIGIN_DOMESTIC = "https://creator.xiaohongshu.com";
-const XHS_ORIGIN_OVERSEAS = "https://creator.rednote.com";
-const XHS_PUBLISH_PATH = "/publish/publish?from=homepage&target=video";
-const xhsOriginFromUrl = (url?: string) => {
-  try {
-    const host = new URL(url || "").hostname.toLowerCase();
-    if (host === "rednote.com" || host.endsWith(".rednote.com"))
-      return XHS_ORIGIN_OVERSEAS;
-  } catch {
-    // 空 URL 或非法 URL 时按国内站处理
-  }
-  return XHS_ORIGIN_DOMESTIC;
-};
-const weixinPostListRecorder = `(()=>{try{if(window.__multipublishPostListRecorder)return true;window.__multipublishPostListRecorder=true;window.__multipublishPostListEvidence=[];const record=(url,body)=>{if(!/\\/post\\/post_list(?:\\?|$)/.test(String(url||""))||typeof body!=="string")return;try{const parsed=JSON.parse(body);const list=parsed?.data?.list;if(!Array.isArray(list))return;const titles=list.map(item=>({objectId:String(item?.objectId||"").slice(0,120),createTime:item?.createTime,titles:[item?.desc?.description,item?.desc?.mpTitle,item?.description,item?.title,...(Array.isArray(item?.desc?.shortTitle)?item.desc.shortTitle.map(value=>typeof value==="string"?value:value?.shortTitle):[])].filter(value=>typeof value==="string"&&value.trim())}));window.__multipublishPostListEvidence.push({url:String(url),titles});if(window.__multipublishPostListEvidence.length>4)window.__multipublishPostListEvidence.shift()}catch(_){}};const fetch0=window.fetch;if(typeof fetch0==="function")window.fetch=function(input,init){const url=typeof input==="string"?input:input?.url||"";return fetch0.call(this,input,init).then(response=>{if(/\\/post\\/post_list(?:\\?|$)/.test(String(url)))response.clone().text().then(body=>record(url,body)).catch(()=>{});return response})};const open0=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(method,url){this.__multipublishPostListUrl=String(url||"");return open0.apply(this,arguments)};const send0=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.send=function(body){if(/\\/post\\/post_list(?:\\?|$)/.test(this.__multipublishPostListUrl||""))this.addEventListener("load",()=>{try{record(this.__multipublishPostListUrl,this.responseText)}catch(_){}});return send0.call(this,body)};return true}catch(_){return false}})()`;
-const extractWeixinPostListTitles = (body: string) => {
-  try {
-    const list = JSON.parse(body)?.data?.list;
-    if (!Array.isArray(list)) return [] as string[];
-    return list.flatMap((item: any) =>
-      [
-        item?.desc?.description,
-        item?.desc?.mpTitle,
-        item?.description,
-        item?.title,
-        ...(Array.isArray(item?.desc?.shortTitle)
-          ? item.desc.shortTitle.map((value: any) =>
-              typeof value === "string" ? value : value?.shortTitle,
-            )
-          : []),
-      ].filter(
-        (value): value is string =>
-          typeof value === "string" && Boolean(value.trim()),
-      ),
-    );
-  } catch {
-    return [] as string[];
-  }
-};
 export class BrowserManager {
   private views = new Map<string, WebContentsView>();
   private inspectTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -151,6 +105,29 @@ export class BrowserManager {
   }
   private xhsUrl(account: Account, path: string) {
     return this.xhsOrigin(account).replace(/\/+$/, "") + path;
+  }
+  private platformFileHost(): PlatformFileHost {
+    return {
+      getFileInputs: (wc) => this.getFileInputs(wc),
+      setFileInput: (wc, nodeId, files) => this.setFileInput(wc, nodeId, files),
+    };
+  }
+  private platformUploadHost(): PlatformUploadHost {
+    return {
+      ...this.platformFileHost(),
+      clickButtonByText: (wc, texts, preferBottom, trustedOnly) =>
+        this.clickButtonByText(wc, texts, preferBottom, trustedOnly),
+    };
+  }
+  async selectBilibiliDeclaration(wc: Electron.WebContents, force = false) {
+    const plugin = getBuiltinPlatformPlugin("bilibili");
+    return (
+      (await plugin?.selectDeclaration?.(wc, force)) ?? {
+        needed: false,
+        fixed: false,
+        found: false,
+      }
+    );
   }
   private async flushAccountSession(accountId: string, reason: string) {
     const existing = this.sessionFlushes.get(accountId);
@@ -368,7 +345,8 @@ export class BrowserManager {
         progress,
         configPlugin,
       );
-    if (!platformMap[account.platform])
+    const builtin = getBuiltinPlatformPlugin(account.platform);
+    if (!builtin)
       return {
         status: "failed" as const,
         message: "平台插件未安装或已失效：" + account.platform,
@@ -377,7 +355,7 @@ export class BrowserManager {
     // 反映出停在哪一步，而不是永远停在 pending。
     await progress(
       "opening",
-      "正在准备" + platformMap[account.platform].name + "发布任务…",
+      "正在准备" + builtin.meta.name + "发布任务…",
     );
     const videoPath = draft.mediaPaths[0];
     if (!videoPath)
@@ -450,7 +428,7 @@ export class BrowserManager {
     try {
       await progress(
         "opening",
-        "正在进入" + platformMap[account.platform].name + "发布页面",
+        "正在进入" + builtin.meta.name + "发布页面",
       );
       // 网络抖动会导致发布页一次加载直接失败（2026-11-04 实证：快手
       // ERR_CONNECTION_CLOSED (-100) 整个任务失败，同期其他平台正常），
@@ -461,7 +439,7 @@ export class BrowserManager {
             .loadURL(
               account.platform === "xiaohongshu"
                 ? this.xhsUrl(account, XHS_PUBLISH_PATH)
-                : platformMap[account.platform].publishUrl,
+                : builtin.meta.publishUrl,
             )
             .then(() => undefined)
             .catch((error) => {
@@ -710,7 +688,7 @@ export class BrowserManager {
         return {
           status: "manual_required" as const,
           message:
-            platformMap[account.platform].name +
+            builtin.meta.name +
             "登录已失效，请在账号管理重新扫码登录",
         };
       }
@@ -741,11 +719,11 @@ export class BrowserManager {
           return {
             status: "success" as const,
             message:
-              platformMap[account.platform].name + "后台已存在完整目标标题：" +
+              builtin.meta.name + "后台已存在完整目标标题：" +
               draft.title + "，未重复发布",
           };
         await wc
-          .loadURL(platformMap[account.platform].publishUrl)
+          .loadURL(builtin.meta.publishUrl)
           .catch((error) => {
             if (!/ERR_ABORTED/.test(String(error))) throw error;
           });
@@ -781,7 +759,7 @@ export class BrowserManager {
         // B站会把上次未提交的稿件静默恢复成分P（2026-11-04 Strata 实证：
         // 连续三轮分P 1→2→3 累积，恢复稿卡在"上传中"会让立即投稿永久
         // 无效）。上传前清掉已恢复的分P条目
-        const restoredCleanup = await this.cleanupBilibiliPageEntries(
+        const restoredCleanup = await builtin.cleanupUploadPage?.(
           wc,
           "restored",
         );
@@ -790,12 +768,17 @@ export class BrowserManager {
             "bilibili-restored-p-cleanup " +
               JSON.stringify(restoredCleanup).slice(0, 3000),
           );
-        if (restoredCleanup && restoredCleanup.clicked > 0) await sleep(2500);
+        if (restoredCleanup && (restoredCleanup.clicked ?? 0) > 0)
+          await sleep(2500);
       }
       await progress("uploading", "正在等待平台上传控件");
       let videoNodeId = 0;
-      if (account.platform === "bilibili") {
-        videoNodeId = await this.uploadBilibiliVideo(wc, draft.mediaPaths[0]);
+      if (builtin.uploadVideo) {
+        videoNodeId = await builtin.uploadVideo(
+          wc,
+          draft.mediaPaths[0],
+          this.platformUploadHost(),
+        );
       } else if (account.platform === "weixin") {
         const inputs = await this.waitForFileInputs(wc, 60000);
         const videoInput =
@@ -897,7 +880,7 @@ export class BrowserManager {
               return {
                 status: "manual_required" as const,
                 message:
-                  platformMap[account.platform].name +
+                  builtin.meta.name +
                   "账号登录已失效（当前停在登录页），请在应用内打开该平台重新登录后，再点重新发布",
               };
             }
@@ -923,7 +906,7 @@ export class BrowserManager {
               return {
                 status: "manual_required" as const,
                 message:
-                  platformMap[account.platform].name +
+                  builtin.meta.name +
                   "平台页面内层应用加载失败（平台侧故障，已自动刷新 " +
                   String(spaBrokenRounds) +
                   " 次未恢复，页面快照已记录到日志）。这不是本工具的问题，请稍后点重新发布",
@@ -971,7 +954,11 @@ export class BrowserManager {
             // The page fell back to the video-select screen after the file
             // injection; re-drive the upload instead of timing out later.
             await writeBrowserLog("bilibili-upload-landing-retry");
-            await this.uploadBilibiliVideo(wc, draft.mediaPaths[0]);
+            await builtin.uploadVideo?.(
+              wc,
+              draft.mediaPaths[0],
+              this.platformUploadHost(),
+            );
           }
           await sleep(2000);
         }
@@ -1684,7 +1671,7 @@ export class BrowserManager {
                       );
                       // chooser 也不弹时改用 DataTransfer/drop 注入，
                       // 完全不依赖 input 与用户手势
-                      const dropped = await this.dropToutiaoCover(
+                      const dropped = await builtin.capabilities.dropCover?.(
                         wc,
                         draft.coverPath,
                       );
@@ -1904,10 +1891,11 @@ export class BrowserManager {
                 coverFailureState.slice(0, 16000),
             );
             if (draft.coverPath)
-              await this.injectToutiaoCover(
+              await builtin.capabilities.injectCover?.(
                 wc,
                 draft.coverPath,
                 videoNodeId,
+                this.platformFileHost(),
               );
             // 关掉封面弹窗，避免遮罩挡住发布按钮（2026-11-07 Ripple
             // 批次实证：只点"取消/关闭"后弹窗可能仍在，发布点击打在
@@ -2044,17 +2032,14 @@ export class BrowserManager {
             await sleep(1500);
           }
         }
+      } else if (builtin.waitForPublishReady) {
+        ready = await builtin.waitForPublishReady(wc, publishTimeout);
       } else {
-        ready =
-          account.platform === "xiaohongshu"
-            ? await this.waitForXhsPublishReady(wc, publishTimeout)
-            : account.platform === "bilibili"
-              ? await this.waitForBilibiliPublishReady(wc, publishTimeout)
-              : await this.waitForPublishReady(
-                  wc,
-                  account.platform,
-                  publishTimeout,
-                );
+        ready = await this.waitForPublishReady(
+          wc,
+          account.platform,
+          publishTimeout,
+        );
       }
       if (!ready) {
         const douyinDiagnostics =
@@ -2121,20 +2106,10 @@ export class BrowserManager {
       let scheduleSetOk = false;
       if (
         draft.scheduledAt &&
-        ["douyin", "xiaohongshu", "kuaishou", "toutiao", "bilibili"].includes(
-          account.platform,
-        )
+        builtin.capabilities.schedule &&
+        builtin.setSchedule
       ) {
-        const result =
-          account.platform === "douyin"
-            ? await this.setDouyinSchedule(wc, draft.scheduledAt)
-            : account.platform === "xiaohongshu"
-              ? await this.setXhsSchedule(wc, draft.scheduledAt)
-              : account.platform === "kuaishou"
-                ? await this.setKuaishouSchedule(wc, draft.scheduledAt)
-                : account.platform === "bilibili"
-                  ? await this.setBilibiliSchedule(wc, draft.scheduledAt)
-                  : await this.setToutiaoSchedule(wc, draft.scheduledAt);
+        const result = await builtin.setSchedule(wc, draft.scheduledAt);
         scheduleNotes = [result.note];
         await writeBrowserLog(
           "schedule-set platform=" +
@@ -2144,7 +2119,7 @@ export class BrowserManager {
         );
         if (!result.ok)
           throw new Error(
-            platformMap[account.platform].name +
+            builtin.meta.name +
               "定时发布设置失败：" +
               result.note,
           );
@@ -2161,10 +2136,7 @@ export class BrowserManager {
       // 声明类选项的勾选结果直接写进任务消息：用户能在界面上看到
       // "原创已勾选"还是"未找到控件"，不再需要靠猜。
       const declarationNotes: string[] = [];
-      if (
-        draft.declareOriginal &&
-        ["douyin", "xiaohongshu", "weixin"].includes(account.platform)
-      ) {
+      if (draft.declareOriginal && builtin.capabilities.declareOriginal) {
         if (account.platform === "douyin") {
           // 实测（2026-10-26 多轮多 frame 扫描）：抖音网页版创作者中心
           // 发布页没有任何"声明原创"开关——抖音的原创标识由平台根据内容
@@ -2925,7 +2897,7 @@ export class BrowserManager {
           return {
             status: "success" as const,
             message:
-              platformMap[account.platform].name +
+              builtin.meta.name +
               "定时发布已提交（" +
               (draft.scheduledAt || "") +
               "），由平台到点自动发布；" +
@@ -2967,7 +2939,7 @@ export class BrowserManager {
         return {
           status: "success" as const,
           message:
-            platformMap[account.platform].name +
+            builtin.meta.name +
             "作品管理已找到目标标题，发布成功：" +
             verified.url +
             declarationSuffix +
@@ -3034,7 +3006,7 @@ export class BrowserManager {
           return {
             status: "success" as const,
             message:
-              platformMap[account.platform].name +
+              builtin.meta.name +
               "作品管理已找到目标标题，发布成功：" +
               lateVerified.url +
               declarationSuffix +
@@ -3084,7 +3056,7 @@ export class BrowserManager {
           return {
             status: "success" as const,
             message:
-              platformMap[account.platform].name +
+              builtin.meta.name +
               "迟到验真：作品管理已找到目标标题，发布成功：" +
               lateVerify.url +
               declarationSuffix,
@@ -3258,51 +3230,6 @@ export class BrowserManager {
       if (!automationWindow.isDestroyed()) automationWindow.destroy();
     }
   }
-  private async waitForXhsPublishReady(
-    wc: Electron.WebContents,
-    timeout: number,
-  ) {
-    if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-    await wc.debugger.sendCommand("Page.enable");
-    await wc.debugger.sendCommand("DOM.enable");
-    const startedAt = Date.now();
-    while (Date.now() - startedAt < timeout) {
-      const flattened = await wc.debugger.sendCommand(
-        "DOM.getFlattenedDocument",
-        { depth: -1, pierce: true },
-      );
-      const nodes = flattened.nodes as Array<{
-        nodeId: number;
-        parentId?: number;
-        nodeName: string;
-        nodeValue?: string;
-        attributes?: string[];
-        backendNodeId?: number;
-      }>;
-      const byId = new Map(nodes.map((node) => [node.nodeId, node]));
-      for (const textNode of nodes.filter(
-        (node) =>
-          node.nodeName === "#text" && (node.nodeValue || "").trim() === "发布",
-      )) {
-        let current: typeof textNode | undefined = textNode;
-        while (current && current.nodeName !== "BUTTON" && current.parentId)
-          current = byId.get(current.parentId);
-        if (current?.nodeName === "BUTTON") {
-          const attributes = current.attributes || [];
-          const attributeMap = new Map<string, string>();
-          for (let index = 0; index < attributes.length; index += 2)
-            attributeMap.set(attributes[index], attributes[index + 1] || "");
-          if (
-            !attributeMap.has("disabled") &&
-            attributeMap.get("aria-disabled") !== "true"
-          )
-            return true;
-        }
-      }
-      await sleep(2000);
-    }
-    return false;
-  }
   private async captureFailure(
     wc: Electron.WebContents,
     platform: Account["platform"],
@@ -3322,87 +3249,15 @@ export class BrowserManager {
     timeout: number,
   ) {
     const start = Date.now();
-    let lastWeixinFrameDiagnosticAt = 0;
+    const plugin = getBuiltinPlatformPlugin(platform);
     while (Date.now() - start < timeout) {
-      const url = wc.getURL();
-      if (
-        platform === "douyin" &&
-        /creator-micro\/content\/(publish|post\/video)/.test(url)
-      ) {
-        const ready = await wc.executeJavaScript(
-          "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const title=[...document.querySelectorAll('input')].find(e=>visible(e)&&/标题|作品名称/.test(e.placeholder||''));const editor=[...document.querySelectorAll('[contenteditable=true]')].find(visible);return!!title&&!!editor})()",
-        );
+      if (plugin?.editorReady) {
+        const ready = await plugin.editorReady(wc, {
+          uploadFailure: this.weixinUploadFailures.get(wc.id),
+        });
         if (ready) return true;
       }
-      if (platform === "xiaohongshu") {
-        const ready = await wc.executeJavaScript(
-          "!!document.querySelector('input[placeholder*=标题],input[placeholder*=填写标题],input.upload-input')",
-        );
-        if (ready) return true;
-      }
-      if (platform === "kuaishou") {
-        const ready = await wc.executeJavaScript(
-          "(()=>{const text=document.body?.innerText||'';return /描述|封面设置|发布设置/.test(text)&&!!document.querySelector('[contenteditable=true],textarea,input')})()",
-        );
-        if (ready) return true;
-      }
-      if (platform === "toutiao") {
-        const ready = await wc.executeJavaScript(
-          "(()=>{const text=document.body?.innerText||'';const fields=[...document.querySelectorAll('input,textarea')].filter(e=>e.offsetParent!==null);const cover=/封面|上传封面/.test(text);const settings=/发布设置|发布视频/.test(text);return fields.length>0&&(settings||cover)})()",
-        );
-        if (ready) return true;
-      }
-      if (platform === "weixin") {
-        const uploadFailure = this.weixinUploadFailures.get(wc.id);
-        if (uploadFailure) throw new Error(uploadFailure);
-        const ready = await wc.executeJavaScript(
-          "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const nodes=all(document);const fields=nodes.filter(e=>visible(e)&&(e.matches?.('input,textarea,[contenteditable=true]')||e.getAttribute?.('contenteditable')==='true'));const text=(document.body?.innerText||'')+' '+nodes.map(e=>(e.textContent||'').trim()).join(' ');const login=/扫码登录|手机号登录|验证码登录|APP扫一扫登录/.test(text);const editor=/视频描述|作品描述|发表视频|声明原创|原创声明|封面|发布设置|添加话题/.test(text);const uploadError=/上传失败|上传出错|视频格式不支持|文件损坏/.test(text);return{ok:/channels\\.weixin\\.qq\\.com\\/platform/.test(location.href)&&!login&&!uploadError&&fields.length>0&&editor,url:location.href,fields:fields.length,editor,uploadError,login,text:text.slice(-1800)}})()",
-        );
-        void writeBrowserLog(
-          "weixin-editor-check url=" +
-            wc.getURL() +
-            " result=" +
-            JSON.stringify(ready).slice(0, 2500),
-        );
-        if (ready?.ok) return true;
-        if (Date.now() - lastWeixinFrameDiagnosticAt >= 10000) {
-          lastWeixinFrameDiagnosticAt = Date.now();
-          const frameDiagnostics = await Promise.all(
-            wc.mainFrame.framesInSubtree.map(async (frame) => {
-              const state = await Promise.race([
-                frame
-                  .executeJavaScript(
-                    "(()=>{const summary=e=>({tag:e.tagName,text:(e.textContent||'').trim().slice(0,300),type:e.type||'',placeholder:e.getAttribute?.('placeholder')||'',className:String(e.className||'').slice(0,200),display:getComputedStyle(e).display,visibility:getComputedStyle(e).visibility,rect:(()=>{const r=e.getBoundingClientRect();return{x:r.x,y:r.y,width:r.width,height:r.height}})()});return{url:location.href,title:document.title,visibilityState:document.visibilityState,body:(document.body?.innerText||'').slice(-5000),fields:[...document.querySelectorAll('input,textarea,[contenteditable=true]')].map(summary),buttons:[...document.querySelectorAll('button,[role=button]')].map(summary),videos:[...document.querySelectorAll('video')].map(e=>({...summary(e),src:e.currentSrc||e.src,readyState:e.readyState,duration:e.duration,paused:e.paused}))}})()",
-                  )
-                  .catch((error) => ({ error: String(error) })),
-                new Promise<{ error: string }>((resolve) =>
-                  setTimeout(() => resolve({ error: "frame timeout" }), 2000),
-                ),
-              ]);
-              return {
-                frameUrl: frame.url,
-                frameName: frame.name,
-                state,
-              };
-            }),
-          );
-          await writeBrowserLog(
-            "weixin-frame-diagnostics " +
-              JSON.stringify(frameDiagnostics).slice(0, 30000),
-          );
-        }
-      }
-      if (platform === "bilibili") {
-        const ready = await wc.executeJavaScript(
-          "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const nodes=all(document);const url=/member\\.bilibili\\.com\\/platform\\/upload\\/video(?:\\/|$)/.test(location.href);const fields=nodes.filter(e=>visible(e)&&(e.matches?.('input,textarea,[contenteditable=true]')||e.getAttribute?.('contenteditable')==='true'));const title=fields.some(e=>/标题|稿件标题|视频标题/.test(e.getAttribute?.('placeholder')||''));const declaration=fields.some(e=>/创建声明|创作声明|自制声明/.test(e.getAttribute?.('placeholder')||''));const text=((document.body?.innerText||'')+' '+nodes.map(e=>(e.textContent||'').trim()).join(' ')).slice(-16000);const editor=title||declaration||/立即投稿|立即投稿|投稿类型|自制声明|添加标签|视频封面/.test(text);const uploadDone=/上传完成|视频已上传|转码完成|视频预览/.test(text)||nodes.some(e=>visible(e)&&e.tagName==='VIDEO');return{ok:url&&editor,uploadDone,fields:fields.length,url,text:text.slice(-1800)}})()",
-        );
-        if (ready?.ok || (ready?.uploadDone && ready?.fields > 0)) return true;
-      }
-      if (
-        !["douyin", "xiaohongshu", "kuaishou", "weixin", "bilibili"].includes(
-          platform,
-        )
-      ) {
+      if (!plugin || plugin.capabilities.editorCheck !== "exclusive") {
         const ready = await wc.executeJavaScript(
           "!!document.querySelector('textarea,[contenteditable=true],input[placeholder*=标题]')",
         );
@@ -4138,562 +3993,6 @@ export class BrowserManager {
         .catch(() => undefined);
     }
   }
-  private async waitForBilibiliVideoInput(
-    wc: Electron.WebContents,
-    timeout: number,
-  ) {
-    const start = Date.now();
-    while (Date.now() - start < timeout) {
-      try {
-        if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-        await wc.debugger.sendCommand("DOM.enable");
-        const flattened = await wc.debugger.sendCommand(
-          "DOM.getFlattenedDocument",
-          { depth: -1, pierce: true },
-        );
-        const nodes = flattened.nodes as Array<{
-          nodeId: number;
-          backendNodeId?: number;
-          parentId?: number;
-          nodeName: string;
-          attributes?: string[];
-        }>;
-        const byId = new Map(nodes.map((node) => [node.nodeId, node]));
-        const candidates: Array<{
-          nodeId: number;
-          score: number;
-          order: number;
-          info?: string;
-        }> = [];
-        for (const [order, node] of nodes.entries()) {
-          if (node.nodeName !== "INPUT") continue;
-          const attrs = node.attributes || [];
-          const values = new Map<string, string>();
-          for (let index = 0; index < attrs.length; index += 2)
-            values.set(attrs[index], attrs[index + 1] || "");
-          if ((values.get("type") || "").toLowerCase() !== "file") continue;
-          const accept = values.get("accept") || "";
-          if (/image/i.test(accept) && !/video/i.test(accept)) continue;
-          let score = /video/i.test(accept) ? 0 : 100;
-          let current: typeof node | undefined = node;
-          for (
-            let depth = 0;
-            current && depth < 10;
-            depth++,
-              current = current.parentId
-                ? byId.get(current.parentId)
-                : undefined
-          ) {
-            const context = (current.attributes || []).join(" ");
-            if (/display\s*:\s*none|visibility\s*:\s*hidden/i.test(context))
-              score += 500;
-            if (/draft|history|old|stale|草稿|历史|旧稿|已上传/i.test(context))
-              score += 10000;
-            if (/upload|video|drag|上传|视频|拖拽/i.test(context)) score -= 100;
-          }
-          candidates.push({
-            nodeId: node.backendNodeId || node.nodeId,
-            score,
-            order,
-            info:
-              (values.get("accept") || "") +
-              " | " +
-              (node.attributes || []).join(" ").slice(0, 200),
-          });
-        }
-        candidates.sort((a, b) => a.score - b.score || a.order - b.order);
-        if (candidates[0]) return candidates[0];
-      } catch {}
-      await sleep(500);
-    }
-    return undefined;
-  }
-  // 直连兜底用：枚举页面上全部 video 类 file input 节点（pierce 穿透
-  // shadow DOM），排除带草稿/历史稿祖先标记的陈旧节点。chooser 永不
-  // 弹开时（2026-11-06 用户批次实证），单点设置可能押错 input——真正
-  // 绑定上传组件的未必是可见/评分最高的那个，必须逐个覆盖。
-  // 2026-11-06 Gemini 批次实证：B站投稿页强制要求「创作声明」，
-  // 未选择时点击立即投稿会被平台直接拒绝，页面停在 frame 并提示
-  // "请添加创作声明"，鼠标/JS 重试都无效，后续所有后台验真必然
-  // miss（此前误判为"稿件列表延迟"）。补选"内容无需标注"即可提交。
-  // 2026-11-06 Gemini 批次实证：B站强制「创作声明」，未选时提交被拒
-  // 并提示"请添加创作声明"，页面停在 frame，后续所有验真必然 miss。
-  // 声明下拉 .bcc-select-list-wrap 常态 display:none，选项 li.bcc-option
-  // 一直在 DOM 里但不可见——任何"可见元素"过滤都找不到它，坐标点击
-  // 展开也不可靠。直接对隐藏 li 派发 click（Vue 监听与可见性无关），
-  // 再回读 input.value 确认真的设上了。
-  async selectBilibiliDeclaration(wc: Electron.WebContents, force = false) {
-    const probeMode =
-      process.env.MULTIPUBLISH_BILIBILI_DECLARATION_PROBE === "1";
-    const warning = (await wc
-      .executeJavaScript(
-        "/请添加创作声明|请选择创作声明|创作声明不能为空/.test(document.body?.innerText||'')",
-      )
-      .catch(() => false)) as boolean;
-    if (!probeMode && !force && !warning)
-      return { needed: false, fixed: false, found: false };
-    // 幂等：已设上值就不重复点击（避免覆盖用户/产品已选的声明类型）
-    const beforeValue = (await wc
-      .executeJavaScript(
-        "(()=>{const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const i=all(document).find(e=>e.tagName==='INPUT'&&/创作声明/.test(e.placeholder||''));return i?(i.value||''):''})()",
-      )
-      .catch(() => "")) as string;
-    if (beforeValue && !probeMode)
-      return { needed: false, fixed: true, found: true, value: beforeValue };
-    const clicked = (await wc
-      .executeJavaScript(
-        "(()=>{const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const items=all(document).filter(e=>{const c=String(e.className||'');return /bcc-option/.test(c)&&(e.tagName==='LI'||e.tagName==='SPAN')});const pick=t=>items.find(e=>e.tagName==='LI'&&(e.textContent||'').trim()===t)||items.find(e=>(e.textContent||'').trim()===t);const target=pick('含AI生成内容')||pick('内容无需标注')||items.find(e=>e.tagName==='LI');if(!target)return{found:false,items:items.length};target.click();return{found:true,text:(target.textContent||'').trim(),tag:target.tagName,cls:String(target.className||''),items:items.length}})()",
-      )
-      .catch(() => ({ found: false }))) as {
-      found: boolean;
-      text?: string;
-      items?: number;
-    };
-    await sleep(900);
-    const state = (await wc
-      .executeJavaScript(
-        "(()=>{const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const i=all(document).find(e=>e.tagName==='INPUT'&&/创作声明/.test(e.placeholder||''));return{value:i?(i.value||''):'',warning:/请添加创作声明|请选择创作声明|创作声明不能为空/.test(document.body?.innerText||'')}})()",
-      )
-      .catch(() => ({ value: "", warning: false }))) as {
-      value: string;
-      warning: boolean;
-    };
-    await writeBrowserLog(
-      "bilibili-declaration " +
-        JSON.stringify({
-          ...clicked,
-          beforeValue,
-          warningBefore: warning,
-          ...state,
-          probeMode,
-          force,
-        }),
-    );
-    // 探针模式只验证"能点中并写入声明"，不改变发布流程判断
-    if (probeMode)
-      return {
-        needed: true,
-        fixed: false,
-        found: clicked.found && !!state.value,
-        value: state.value,
-      };
-    return {
-      needed: true,
-      fixed: !!state.value || !state.warning,
-      found: clicked.found,
-      value: state.value,
-    };
-  }
-  private async listBilibiliVideoInputNodes(wc: Electron.WebContents) {
-    try {
-      if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-      await wc.debugger.sendCommand("DOM.enable");
-      const flattened = await wc.debugger.sendCommand(
-        "DOM.getFlattenedDocument",
-        { depth: -1, pierce: true },
-      );
-      const nodes = flattened.nodes as Array<{
-        nodeId: number;
-        backendNodeId?: number;
-        parentId?: number;
-        nodeName: string;
-        attributes?: string[];
-      }>;
-      const byId = new Map(nodes.map((node) => [node.nodeId, node]));
-      const result: number[] = [];
-      for (const node of nodes) {
-        if (node.nodeName !== "INPUT") continue;
-        const attrs = node.attributes || [];
-        const values = new Map<string, string>();
-        for (let index = 0; index < attrs.length; index += 2)
-          values.set(attrs[index], attrs[index + 1] || "");
-        if ((values.get("type") || "").toLowerCase() !== "file") continue;
-        const accept = values.get("accept") || "";
-        if (/image/i.test(accept) && !/video/i.test(accept)) continue;
-        let stale = false;
-        let current: typeof node | undefined = node;
-        for (
-          let depth = 0;
-          current && depth < 10;
-          depth++,
-            current = current.parentId
-              ? byId.get(current.parentId)
-              : undefined
-        ) {
-          const context = (current.attributes || []).join(" ");
-          if (/draft|history|old|stale|草稿|历史|旧稿|已上传/i.test(context)) {
-            stale = true;
-            break;
-          }
-        }
-        if (!stale) result.push(node.backendNodeId || node.nodeId);
-      }
-      return result;
-    } catch {
-      return [];
-    }
-  }
-  // After DOM.setFileInputFiles the platform may silently drop the upload and
-  // fall back to the video-select landing page. Confirm the upload really
-  // started (progress text, editor form, or a rendered video) before trusting
-  // the file injection.
-  private async waitForBilibiliUploadStart(
-    wc: Electron.WebContents,
-    timeout: number,
-  ) {
-    const start = Date.now();
-    let evidence = "";
-    while (Date.now() - start < timeout) {
-      const state = await wc
-        .executeJavaScript(
-          "(()=>{const text=document.body?.innerText||'';const visible=e=>!!e&&e.offsetParent!==null;return{uploading:/上传中|正在上传|剩余时间|上传速度|上传进度|正在转码|转码中|上传完成|秒传|上传成功|视频预览/.test(text),editor:/稿件标题|立即投稿|投稿类型|添加标签/.test(text)||[...document.querySelectorAll('input,textarea')].some(e=>visible(e)&&/标题|稿件标题|视频标题/.test(e.placeholder||'')),video:[...document.querySelectorAll('video')].some(visible),landing:/点击上传或将视频拖拽到此区域/.test(text)}})()",
-        )
-        .catch(() => ({
-          uploading: false,
-          editor: false,
-          video: false,
-          landing: true,
-        }));
-      evidence = JSON.stringify(state).slice(0, 2000);
-      if (state.uploading || state.editor || state.video)
-        return { started: true, evidence };
-      await sleep(1500);
-    }
-    return { started: false, evidence };
-  }
-  // 清理B站上传页的分P条目。mode=restored：清除自动恢复的历史稿件分P
-  // （上传前调用，标记是"更换视频"按钮）；mode=zombie：清除卡在"上传中"
-  // 的分P（提交被挡时调用）。每次都会把条目 DOM 结构落盘，删除控件
-  // 找不到时靠 dump 定位真实控件
-  private async cleanupBilibiliPageEntries(
-    wc: Electron.WebContents,
-    mode: "restored" | "zombie",
-  ) {
-    const modeJson = JSON.stringify(mode);
-    return await wc
-      .executeJavaScript(
-        "(()=>{" +
-          "const body=document.body?.innerText||'';" +
-          "const mode=" +
-          modeJson +
-          ";" +
-          "let markers=[];" +
-          "if(mode==='restored'){" +
-          "if(!/更换视频/.test(body))return{need:false,reason:'no-restored'};" +
-          "markers=[...document.querySelectorAll('button,div,span,a')].filter(e=>e.getClientRects?.().length>0&&(e.textContent||'').trim()==='更换视频');" +
-          "}else{" +
-          "if(!/上传中/.test(body)||!/上传完成|更换视频/.test(body))return{need:false,reason:'no-zombie'};" +
-          "markers=[...document.querySelectorAll('div,li,span,p')].filter(e=>e.getClientRects?.().length>0&&(e.textContent||'').includes('上传中')).sort((a,b)=>(a.textContent||'').length-(b.textContent||'').length).slice(0,2);" +
-          "}" +
-          "const results=[];let clicked=0;" +
-          "for(const marker of markers.slice(0,4)){" +
-          "let root=marker;" +
-          "for(let i=0;i<8&&root&&root!==document.body;i++,root=root.parentElement){const t=(root.textContent||'');if(t.length>60&&t.length<600)break;}" +
-          "if(!root||root===document.body)continue;" +
-          "const dels=[...root.querySelectorAll('button,[role=button],i,[class*=delete],[class*=close],[class*=remove]')].filter(e=>e.getClientRects?.().length>0&&(/^删除$/.test((e.textContent||'').trim())||/delete|close|remove/i.test(String(e.className||''))));" +
-          "const del=dels[0];" +
-          "results.push({text:(root.textContent||'').slice(0,80),delFound:!!del,delCls:del?String(del.className||'').slice(0,80):'',html:root.outerHTML.slice(0,700)});" +
-          "if(del){del.click();clicked++;}" +
-          "}" +
-          "return{need:true,mode,candidates:markers.length,clicked,results};" +
-          "})()",
-      )
-      .catch(() => undefined);
-  }
-  private async uploadBilibiliVideo(wc: Electron.WebContents, file: string) {
-    if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-    await wc.debugger.sendCommand("Page.enable").catch(() => undefined);
-    let chooserNodeId: number | undefined;
-    const listener = (_event: Electron.Event, method: string, params: any) => {
-      if (method === "Page.fileChooserOpened" && params?.backendNodeId)
-        chooserNodeId = params.backendNodeId;
-    };
-    wc.debugger.on("message", listener);
-    await wc.debugger.sendCommand("Page.setInterceptFileChooserDialog", {
-      enabled: true,
-    });
-    try {
-      // B站上传页是 SPA：publish-loaded 后前端还要渲染几秒。先等上传
-      // 元素出现（最多 25 秒），否则 3 次重试会在 2 秒内全部落空
-      // （2026-10-28 实证：publish-loaded 后 2 秒即报 upload button not found）
-      for (let wait = 0; wait < 25; wait += 2) {
-        const appeared = await wc
-          .executeJavaScript(
-            "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0;return [...document.querySelectorAll('*')].some(e=>visible(e)&&/上传视频|点击上传|选择视频|拖拽|上传文件/.test((e.textContent||'').trim())&&(e.textContent||'').trim().length<20)})()",
-          )
-          .catch(() => false);
-        if (appeared) break;
-        await sleep(2000);
-      }
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        chooserNodeId = undefined;
-        const clicked = await this.clickButtonByText(
-          wc,
-          ["上传视频", "点击上传视频", "选择视频", "点击上传", "上传文件", "选择文件"],
-          false,
-          true,
-        );
-        let fallbackClicked = false;
-        if (!clicked) {
-          fallbackClicked = await wc
-            .executeJavaScript(
-              "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const nodes=all(document).filter(visible);const target=nodes.filter(e=>/上传|选择|拖拽/.test((e.textContent||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||''))&&/视频|文件|video|upload/i.test((e.textContent||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')+' '+String(e.className||''))).sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height})[0];if(!target)return false;target.click();return true})()",
-            )
-            .catch(() => false);
-        }
-        let inputNodeId = 0;
-        if (!clicked && !fallbackClicked) {
-          // 按钮文本找不到时不再直接抛错（2026-11-04 MIT 批次实证：
-          // "upload button not found" 时页面可能改版/文本在 iframe 里）。
-          // 先落盘现场快照，再尝试直接 pierce 搜索上传 file input 绑文件
-          const buttonSnapshot = await wc
-            .executeJavaScript(
-              "(()=>JSON.stringify({url:location.href,frames:[...document.querySelectorAll('iframe')].map(f=>({src:(f.src||'').slice(0,120)})),buttons:[...document.querySelectorAll('button,[role=button],div,span')].filter(e=>e.getClientRects?.().length>0&&(e.textContent||'').trim().length<24).map(e=>(e.textContent||'').trim()).filter(t=>/上传|投稿|拖拽|选择|视频/.test(t)).slice(0,30),body:(document.body?.innerText||'').slice(0,1500)}))()",
-            )
-            .catch(() => "");
-          await writeBrowserLog(
-            "bilibili-upload-button-missing " +
-              String(buttonSnapshot).slice(0, 4000),
-          );
-          const direct = await this.waitForBilibiliVideoInput(wc, 10000);
-          if (direct) {
-            inputNodeId = direct.nodeId;
-            void writeBrowserLog(
-              "bilibili-input-direct " +
-                JSON.stringify({ score: direct.score, info: direct.info }).slice(
-                  0,
-                  600,
-                ),
-            );
-          } else
-            throw new Error("Bilibili current upload button not found");
-        }
-        if (inputNodeId) {
-          // 直接绑定路径：跳过 chooser 等待
-        } else {
-          const chooserStart = Date.now();
-          while (Date.now() - chooserStart < 15000) {
-            if (chooserNodeId) {
-              inputNodeId = chooserNodeId;
-              break;
-            }
-            await sleep(200);
-          }
-          if (!inputNodeId) {
-            // chooser 未开：程序化 click 真实的 video input，让页面自己
-            // 打开 chooser（拦截模式下会触发 fileChooserOpened）。
-            // （2026-11-04 Strata 批次实证：CDP 点击上传按钮但 chooser
-            // 三次都没开）
-            // accept 过滤不能只匹配 /video/i：B站 input 的 accept 是
-            // ".mp4,.flv,…" 纯扩展名列表，不含 "video" 字样，旧过滤条件
-            // 永远匹配不到 → 兜底从未生效（2026-11-05 用户批次实证
-            // bilibili-js-input-click false ×3）。改为扩展名列表匹配，
-            // 逐个 click（可见的排前），任一触发 chooser 即被拦截捕获。
-            const jsClicked = await wc
-              .executeJavaScript(
-                "(()=>{const re=/(video\\/|\\.(mp4|flv|avi|wmv|mov|webm|mkv|m4v|mpg|mpeg|ts|rm|rmvb|3gp|f4v|m2ts|mts|m2t|vob|swf|3g2|asf))/i;const all=root=>{const r=[];for(const e of root.querySelectorAll('input[type=file]'))r.push(e);for(const e of root.querySelectorAll('*'))if(e.shadowRoot)r.push(...all(e.shadowRoot));return r};const matched=all(document).filter(e=>re.test(e.accept||''));const inputs=matched.length?matched:all(document).filter(e=>!/image/i.test(e.accept||''));const ordered=inputs.sort((a,b)=>((b.getClientRects?.().length>0)?1:0)-((a.getClientRects?.().length>0)?1:0));let n=0;for(const t of ordered){try{t.click();n++}catch(e){}}return n})()",
-              )
-              .catch(() => 0);
-            await writeBrowserLog(
-              "bilibili-js-input-click " + String(jsClicked),
-            );
-            const jsStart = Date.now();
-            while (Date.now() - jsStart < 6000) {
-              if (chooserNodeId) {
-                inputNodeId = chooserNodeId;
-                break;
-              }
-              await sleep(200);
-            }
-          }
-          if (!inputNodeId) {
-            // input click 仍无 chooser：直接 JS click 上传容器本身，触发
-            // 页面自己的上传事件链。CDP 坐标点击可能被页面推广浮层遮挡
-            // 落空（2026-11-05 用户批次实证：clicked:true 但 chooser 未开）
-            const wrapHit = await wc
-              .executeJavaScript(
-                "(()=>{const sels=['.upload-area','.bcc-upload-wrapper','.upload-wrp','.bcc-upload.upload'];for(const s of sels){const e=[...document.querySelectorAll(s)].find(e=>e.getClientRects?.().length>0);if(!e)continue;e.click();return s}return ''})()",
-              )
-              .catch(() => "");
-            await writeBrowserLog(
-              "bilibili-wrapper-click " + JSON.stringify(wrapHit),
-            );
-            const wrapStart = Date.now();
-            while (Date.now() - wrapStart < 6000) {
-              if (chooserNodeId) {
-                inputNodeId = chooserNodeId;
-                break;
-              }
-              await sleep(200);
-            }
-          }
-          if (!inputNodeId) {
-            const currentInput = await this.waitForBilibiliVideoInput(
-              wc,
-              10000,
-            );
-            if (currentInput) {
-              // 活性校验：SPA 重渲染会让旧节点游离，setFileInput 设到
-              // 游离节点上页面毫无反应（文件在 input.files 里但上传不启动）
-              let live = true;
-              try {
-                const resolved = await wc.debugger.sendCommand(
-                  "DOM.resolveNode",
-                  { backendNodeId: currentInput.nodeId },
-                );
-                const objectId = resolved.object?.objectId;
-                if (objectId) {
-                  const state = await wc.debugger.sendCommand(
-                    "Runtime.callFunctionOn",
-                    {
-                      objectId,
-                      functionDeclaration:
-                        'function(){return{connected:this.isConnected,visible:this.getClientRects().length>0}}',
-                      returnByValue: true,
-                    },
-                  );
-                  const value = state.result?.value;
-                  live = !!(value && value.connected);
-                  await writeBrowserLog(
-                    "bilibili-input-state " +
-                      JSON.stringify(value).slice(0, 200),
-                  );
-                  await wc.debugger
-                    .sendCommand("Runtime.releaseObject", { objectId })
-                    .catch(() => undefined);
-                }
-              } catch {
-                // 校验失败按可用处理
-              }
-              if (live) {
-                inputNodeId = currentInput.nodeId;
-                void writeBrowserLog(
-                  "bilibili-input-picked " +
-                    JSON.stringify({
-                      attempt,
-                      score: currentInput.score,
-                      info: currentInput.info,
-                    }).slice(0, 600),
-                );
-              } else {
-                const fresh = await this.waitForBilibiliVideoInput(wc, 8000);
-                if (fresh) {
-                  inputNodeId = fresh.nodeId;
-                  void writeBrowserLog(
-                    "bilibili-input-refetched " +
-                      JSON.stringify({
-                        attempt,
-                        score: fresh.score,
-                        info: fresh.info,
-                      }).slice(0, 600),
-                  );
-                }
-              }
-            }
-          }
-        }
-        if (!inputNodeId)
-          throw new Error("Bilibili current video upload control not found");
-        const dispatchOnceOnNode = async (nodeId: number) => {
-          try {
-            const resolved = await wc.debugger.sendCommand("DOM.resolveNode", {
-              backendNodeId: nodeId,
-            });
-            const objectId = resolved.object?.objectId;
-            if (!objectId) return -1;
-            const r = await wc.debugger.sendCommand("Runtime.callFunctionOn", {
-              objectId,
-              functionDeclaration:
-                "function(){this.dispatchEvent(new Event('change',{bubbles:true}));return true}",
-              returnByValue: true,
-            });
-            return r.result?.value ? 1 : 0;
-          } catch {
-            return -1;
-          }
-        };
-        // 多输入逐一尝试（2026-11-06 用户批次实证：chooser 永不弹开且单点
-        // 设置页面零反应——页面同时存在可见/隐藏多个 video input，真正绑定
-        // 上传组件的未必是被选中那个；chooser 路径打开的是页面自己使用的
-        // input，直连路径必须覆盖全部候选）。选中节点优先，其余按 pierce
-        // 枚举补充，逐个"设文件+自适应派发"，命中即停。
-        const candidateNodeIds = [inputNodeId];
-        for (const nodeId of await this.listBilibiliVideoInputNodes(wc)) {
-          if (!candidateNodeIds.includes(nodeId)) candidateNodeIds.push(nodeId);
-        }
-        await writeBrowserLog(
-          "bilibili-direct-candidates " + JSON.stringify(candidateNodeIds),
-        );
-        let uploadStart = { started: false, evidence: "" };
-        let dispatched = 0;
-        for (const nodeId of candidateNodeIds) {
-          await this.setFileInput(wc, nodeId, [file]);
-          // 自适应三段式：原生链路可能已自行触发 change（多触发会重复
-          // 加分P，2026-11-05 自测实证 3 分P），所以先等 6s，未启动才
-          // 在该节点上精准派发一次 change，仍未启动才回退全树派发。
-          uploadStart = await this.waitForBilibiliUploadStart(wc, 6000);
-          dispatched = 0;
-          if (!uploadStart.started) {
-            dispatched = await dispatchOnceOnNode(nodeId);
-            uploadStart = await this.waitForBilibiliUploadStart(wc, 8000);
-          }
-          if (!uploadStart.started) {
-            // 文件选择器拦截路径失效时（2026-11-03 实证：按钮点击了但
-            // chooser 从未打开），直接绑定 input 后页面不会自己响应——
-            // 必须手动派发 change/input 事件驱动上传。waitForBilibiliVideoInput
-            // 用 DOM.getFlattenedDocument(pierce:true) 找 input，可能命中
-            // shadow DOM / iframe 里的节点，因此派发必须穿透 shadow root
-            // 与同源 iframe，否则页面根本收不到事件（2026-11-04 实证：
-            // 文件已设但页面始终停在 landing）
-            dispatched = await wc
-              .executeJavaScript(
-                "(()=>{let count=0;const fire=root=>{for(const inp of root.querySelectorAll('input[type=file]')){inp.dispatchEvent(new Event('change',{bubbles:true}));inp.dispatchEvent(new Event('input',{bubbles:true}));count++}for(const el of root.querySelectorAll('*'))if(el.shadowRoot)fire(el.shadowRoot)};fire(document);for(const f of document.querySelectorAll('iframe,frame')){try{if(f.contentDocument&&f.contentDocument!==document)fire(f.contentDocument)}catch(e){}}return count})()",
-              )
-              .catch(() => -1);
-            uploadStart = await this.waitForBilibiliUploadStart(wc, 15000);
-          }
-          void writeBrowserLog(
-            "bilibili-direct-try " +
-              JSON.stringify({
-                nodeId,
-                dispatched,
-                started: uploadStart.started,
-              }),
-          );
-          if (uploadStart.started) break;
-        }
-        // 上传未开始时落盘页面现场：被点元素、全部 file input、页面文本，
-        // 用于定位"点击了但选择器不开/文件已设但页面不响应"的差异
-        let missingDiag = "";
-        if (!uploadStart.started) {
-          missingDiag = await wc
-            .executeJavaScript(
-              "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0;return JSON.stringify({url:location.href,buttons:[...document.querySelectorAll('button,[role=button],div[class*=upload],span[class*=upload]')].filter(e=>visible(e)&&/上传|选择|拖拽/.test((e.textContent||'').trim())&&(e.textContent||'').trim().length<24).map(e=>({tag:e.tagName,text:(e.textContent||'').trim().slice(0,24),cls:String(e.className||'').slice(0,90)})).slice(0,12),fileInputs:[...document.querySelectorAll('input[type=file]')].map(e=>({accept:e.accept||'',visible:visible(e),cls:String(e.className||'').slice(0,60)})),body:(document.body?.innerText||'').slice(0,1500)})})()",
-            )
-            .catch((error) => "诊断失败：" + String(error));
-        }
-        await writeBrowserLog(
-          "bilibili-upload-attempt " +
-            JSON.stringify({
-              attempt,
-              clicked,
-              fallbackClicked,
-              usedChooser: chooserNodeId !== undefined,
-              dispatched,
-              ...uploadStart,
-              diag: missingDiag || undefined,
-            }).slice(0, 6000),
-        );
-        if (uploadStart.started) return inputNodeId;
-      }
-      throw new Error("B站视频上传未开始（已重试 3 次），请检查视频格式与大小");
-    } finally {
-      wc.debugger.removeListener("message", listener);
-      await wc.debugger
-        .sendCommand("Page.setInterceptFileChooserDialog", { enabled: false })
-        .catch(() => undefined);
-    }
-  }
   private async waitForFileInputNearTexts(
     wc: Electron.WebContents,
     texts: string[],
@@ -5337,111 +4636,6 @@ export class BrowserManager {
     }
     return result;
   }
-  // 头条封面弹窗"本地上传"页签经常找不到 accept=image 的控件：
-  // waitForMatchingFileInput 只认 /image/i，平台可能用空 accept 或
-  // ".jpg,.png" 扩展名列表；而 chooser 拦截在本机不弹（2026-11-06
-  // Gemini 批次实证 local-input false / local-chooser false）。
-  // 直接 pierce 枚举全部 file input 逐个注入封面图（B站 v0.1.49 同款
-  // 多候选思路），并精确派发 change 让 React 接管上传。
-  private async injectToutiaoCover(
-    wc: Electron.WebContents,
-    coverPath: string,
-    excludeNodeId: number,
-  ) {
-    const inputs = await this.getFileInputs(wc).catch(
-      () => [] as Awaited<ReturnType<typeof this.getFileInputs>>,
-    );
-    await writeBrowserLog(
-      "toutiao-cover-inputs " +
-        JSON.stringify(
-          inputs.map((i) => ({ nodeId: i.nodeId, accept: i.accept })),
-        ).slice(0, 2000),
-    );
-    const candidates = inputs.filter(
-      (i) => i.nodeId !== excludeNodeId && !/video/i.test(i.accept),
-    );
-    for (const input of candidates) {
-      try {
-        await this.setFileInput(wc, input.nodeId, [coverPath]);
-        if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-        const resolved = await wc.debugger.sendCommand("DOM.resolveNode", {
-          backendNodeId: input.nodeId,
-        });
-        const objectId = resolved.object?.objectId;
-        if (objectId)
-          await wc.debugger.sendCommand("Runtime.callFunctionOn", {
-            objectId,
-            functionDeclaration:
-              "function(){this.dispatchEvent(new Event('change',{bubbles:true}));this.dispatchEvent(new Event('input',{bubbles:true}));return true}",
-            returnByValue: true,
-          });
-        await sleep(2500);
-        const applied = await wc
-          .executeJavaScript(
-            "(()=>{const t=document.body?.innerText||'';return /重新上传封面|更换封面|裁剪完成|完成后无法继续编辑/.test(t)||!!document.querySelector('img[src^=\"blob:\"]')})()",
-          )
-          .catch(() => false);
-        await writeBrowserLog(
-          "toutiao-cover-inject " +
-            JSON.stringify({ nodeId: input.nodeId, applied }),
-        );
-        if (applied) return true;
-      } catch (error) {
-        await writeBrowserLog(
-          "toutiao-cover-inject-error " + String(error).slice(0, 200),
-        );
-      }
-    }
-    return false;
-  }
-  // 头条"本地上传"页签可能既没有常驻图片 input、chooser 也不弹
-  // （2026-11-07 Ling 批次实证 local-input false + local-chooser false）。
-  // 直接构造 File/DataTransfer 派发 dragover/drop，并给任意非视频
-  // file input 赋值 + change：不依赖 chooser、不依赖真实用户手势。
-  private async dropToutiaoCover(
-    wc: Electron.WebContents,
-    coverPath: string,
-  ) {
-    try {
-      const buf = await fs.readFile(coverPath);
-      const mime = /\.png$/i.test(coverPath)
-        ? "image/png"
-        : /\.webp$/i.test(coverPath)
-          ? "image/webp"
-          : "image/jpeg";
-      const name = path.basename(coverPath);
-      const result = (await wc
-        .executeJavaScript(
-          "((b64,mime,name)=>{const bin=atob(b64);const arr=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i);const file=new File([arr],name,{type:mime});const dt=new DataTransfer();dt.items.add(file);const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const visible=e=>!!e&&e.getClientRects?.().length>0;const nodes=all(document).filter(e=>{if(!visible(e))return false;const t=(e.textContent||'').trim();const c=String(e.className||'');const r=e.getBoundingClientRect();return r.width>60&&r.height>40&&(/点击上传|拖拽|上传图片|本地上传|封面/.test(t)||/upload|drop|drag/i.test(c))}).sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height}).slice(0,8);let drops=0;for(const el of nodes){try{el.dispatchEvent(new DragEvent('dragenter',{dataTransfer:dt,bubbles:true,cancelable:true}));el.dispatchEvent(new DragEvent('dragover',{dataTransfer:dt,bubbles:true,cancelable:true}));el.dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true,cancelable:true}));drops++}catch(e){}}let inputs=0;for(const i of all(document).filter(e=>e.tagName==='INPUT'&&e.type==='file'&&!/video/i.test(e.accept||''))){try{i.files=dt.files;i.dispatchEvent(new Event('change',{bubbles:true}));i.dispatchEvent(new Event('input',{bubbles:true}));inputs++}catch(e){}}return{drops,inputs}})(" +
-            JSON.stringify(buf.toString("base64")) +
-            "," +
-            JSON.stringify(mime) +
-            "," +
-            JSON.stringify(name) +
-            ")",
-        )
-        .catch(() => ({ drops: 0, inputs: 0 }))) as {
-        drops: number;
-        inputs: number;
-      };
-      await sleep(2500);
-      const applied = await wc
-        .executeJavaScript(
-          "/裁剪完成|完成后无法继续编辑|更换封面|重新上传封面/.test(document.body?.innerText||'')",
-        )
-        .catch(() => false);
-      await writeBrowserLog(
-        "toutiao-cover-drop " +
-          JSON.stringify({ ...result, applied, bytes: buf.length }),
-      );
-      return !!applied;
-    } catch (error) {
-      await writeBrowserLog(
-        "toutiao-cover-drop-error " + String(error).slice(0, 300),
-      );
-      return false;
-    }
-  }
   private async setFileInput(
     wc: Electron.WebContents,
     nodeId: number,
@@ -5797,38 +4991,6 @@ export class BrowserManager {
       }
     }
   }
-  private async waitForBilibiliPublishReady(
-    wc: Electron.WebContents,
-    timeout: number,
-  ) {
-    const start = Date.now();
-    let lastDiagnosticAt = 0;
-    while (Date.now() - start < timeout) {
-      const state = await wc
-        .executeJavaScript(
-          "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const nodes=all(document).filter(visible);const buttons=nodes.filter(e=>e.matches?.('button,[role=button],a,div,span')&&/^(立即投稿|投稿|发布)$/.test((e.textContent||'').trim()));const publish=buttons.some(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&!String(e.className||'').includes('disabled'));const title=nodes.find(e=>e.matches?.('input,textarea,[contenteditable=true]')&&/标题|稿件标题|视频标题/.test(e.getAttribute('placeholder')||''));const titleValue=typeof title?.value==='string'?title.value:(title?.textContent||'');const text=(document.body?.innerText||'').slice(-16000);return{publish,title:!!titleValue.trim(),failed:/上传失败|转码失败|无视频流信息/.test(text),url:location.href,text:text.slice(-2500)}})()",
-        )
-        .catch(() => ({ publish: false, title: false, failed: false, url: wc.getURL(), text: "" }));
-      if (state.failed) throw new Error("B站平台返回视频上传失败");
-      if (Date.now() - lastDiagnosticAt >= 10000) {
-        lastDiagnosticAt = Date.now();
-        await writeBrowserLog(
-          "bilibili-publish-ready-state " + JSON.stringify(state).slice(0, 5000),
-        );
-      }
-      // Bilibili keeps a static “上传进度” label in the editor after the
-      // upload is complete. The actionable submit control is the reliable
-      // readiness signal, so do not gate on that stale label.
-      // 但"上传中…/当前速度/剩余时间"是上传进行中的真实信号：2026-11-25
-      // Ling 批次实证——上传 0%（0.0MB/s）时"立即投稿"按钮+标题已就绪
-      // 即放行，随后 setBilibiliSchedule 找不到定时开关（尚未渲染）导致
-      // 整个任务失败。上传进行中必须继续等。
-      const uploadOngoing = /上传中|当前速度|剩余时间/.test(state.text);
-      if (state.publish && state.title && !uploadOngoing) return true;
-      await sleep(1500);
-    }
-    return false;
-  }
   private async waitForPublishReady(
     wc: Electron.WebContents,
     platform: Account["platform"],
@@ -6135,25 +5297,18 @@ export class BrowserManager {
     title: string,
     timeout: number,
   ) {
-    const managerUrls: Partial<Record<Account["platform"], string>> = {
-      douyin: "https://creator.douyin.com/creator-micro/content/manage",
-      kuaishou: "https://cp.kuaishou.com/article/manage/video",
-      xiaohongshu: "https://creator.xiaohongshu.com/",
-      toutiao: "https://mp.toutiao.com/profile_v4/manage/content/all",
-      bilibili: "https://member.bilibili.com/platform/upload-manager/article",
-      weixin: "https://channels.weixin.qq.com/platform/post/list",
-    };
-    const managerUrl =
-      platform === "xiaohongshu"
-        ? xhsOriginFromUrl(wc.getURL()) + "/"
-        : managerUrls[platform];
-    if (!managerUrl)
+    const plugin = getBuiltinPlatformPlugin(platform);
+    const platformName = plugin?.meta.name ?? platformMap[platform]?.name ?? platform;
+    const managerUrl = plugin?.capabilities.verifyManagerUrl?.(wc.getURL());
+    if (!plugin || !managerUrl)
       return {
         ok: false,
         url: wc.getURL(),
-        reason: platformMap[platform].name + "尚未配置后台标题验真",
+        reason: platformName + "尚未配置后台标题验真",
       };
-    if (platform === "weixin") {
+    const verifyPostList = plugin.capabilities.verifyPostList === true;
+    const verifyManagerUrl = plugin.capabilities.verifyManagerUrl!;
+    if (verifyPostList) {
       try {
         if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
         await cdpWithTimeout(
@@ -6174,12 +5329,7 @@ export class BrowserManager {
         );
       }
     }
-    const limit =
-      platform === "xiaohongshu"
-        ? 20
-        : platform === "douyin" || platform === "toutiao"
-          ? 30
-          : undefined;
+    const limit = plugin.capabilities.verifyTitleTrimLength;
     const platformTitle = limit
       ? Array.from(title).slice(0, limit).join("")
       : title;
@@ -6201,7 +5351,7 @@ export class BrowserManager {
       // 首页里的 microdu 旧笔记）。
       const targetUrl =
         platform === "xiaohongshu"
-          ? xhsOriginFromUrl(wc.getURL()) + "/new/note-manager"
+          ? verifyManagerUrl(wc.getURL())
           : managerUrl;
       await wc.loadURL(targetUrl).catch((error) => {
         if (!/ERR_ABORTED/.test(String(error))) throw error;
@@ -6225,7 +5375,7 @@ export class BrowserManager {
       }
       const pollUntil = Math.min(start + timeout, Date.now() + 45000);
       while (Date.now() < pollUntil) {
-        if (platform === "weixin") {
+        if (verifyPostList) {
           const evidence = (await Promise.all(
             [wc.mainFrame, ...wc.mainFrame.framesInSubtree].map((frame) =>
               frame
@@ -6266,7 +5416,7 @@ export class BrowserManager {
           return {
             ok: false,
             url: snapshot.url,
-            reason: platformMap[platform].name + "作品管理要求重新登录",
+            reason: platformName + "作品管理要求重新登录",
           };
         const normalizedText = normalize(snapshot.text);
         const matchedRaw = rawExpected.find((value) =>
@@ -6279,16 +5429,9 @@ export class BrowserManager {
         // 就含标题表单，loadURL 失败/被重定向时会把表单标题误判成已
         // 发布（2026-11-04 B站 MIT 实证：verify 停在 upload/video/frame
         // 却报了"已找到目标标题"的假成功）
-        const manageUrlPatterns: Partial<Record<Account["platform"], RegExp>> =
-          {
-            bilibili: /member\.bilibili\.com\/platform\/upload-manager\//,
-            douyin: /creator\.douyin\.com\/creator-micro\/content\/manage/,
-            toutiao: /mp\.toutiao\.com\/profile_v4\/manage\/content\//,
-            kuaishou: /cp\.kuaishou\.com\/article\/manage\//,
-            xiaohongshu: /note-manager/,
-          };
-        const manageUrlOk = manageUrlPatterns[platform]
-          ? manageUrlPatterns[platform]!.test(snapshot.url)
+        const manageUrlPattern = plugin.capabilities.verifyManageUrlPattern;
+        const manageUrlOk = manageUrlPattern
+          ? manageUrlPattern.test(snapshot.url)
           : true;
         if ((matchedRaw || matchedNormalized) && manageUrlOk) {
           await writeBrowserLog("backend-title-verified " + JSON.stringify({
@@ -6299,7 +5442,7 @@ export class BrowserManager {
               : { kind: "normalized", value: matchedNormalized },
             text: snapshot.text.slice(0, 16000),
           }));
-          if (platform === "xiaohongshu" || platform === "douyin") {
+          if (plugin.capabilities.verifyOriginalDeclaration) {
             // 原创声明取证：抖音内容管理页/小红书笔记管理页都不展示"原创"
             // 字样（2026-10-26 实测两页"原创"均 0 次命中），靠列表判断无效。
             // 真正的声明状态在作品/笔记编辑页的"声明原创"开关上，因此进
@@ -6330,588 +5473,8 @@ export class BrowserManager {
     return {
       ok: false,
       url: lastUrl || wc.getURL(),
-      reason: platformMap[platform].name + "作品管理未找到目标标题",
+      reason: platformName + "作品管理未找到目标标题",
     };
-  }
-  /**
-   * 抖音定时发布：在编辑页「发布设置 → 发布时间」勾选"定时发布"并填时间。
-   *
-   * 2026-11-23 只读探针 DOM 实证（进入编辑页后）：
-   *   - label.radio-d4zkru 内含 input.radio-native-p6VBGt[value=0|1]，
-   *     文本"立即发布"/"定时发布"；点 label 切换 data-checked
-   *   - 选中定时后出现 input.semi-input[placeholder="日期和时间"]
-   *     [format="yyyy-MM-dd HH:mm"]，值为本地时间 "YYYY-MM-DD HH:mm"
-   *   - 平台限制："支持2小时后及14天内的定时发布"
-   * 时间输入用 CDP DOM.focus + Input.dispatchKeyEvent（semi-design 受控
-   * 组件，JS setter 不会进 React state，必须真实键盘事件）。
-   */
-  private async setDouyinSchedule(
-    wc: Electron.WebContents,
-    scheduledAt: string,
-  ): Promise<{ ok: boolean; note: string }> {
-    const target = new Date(scheduledAt);
-    if (Number.isNaN(target.getTime()))
-      return { ok: false, note: "定时时间格式无效：" + scheduledAt };
-    const now = Date.now();
-    const delta = target.getTime() - now;
-    if (delta < 2 * 3600_000)
-      // 2026-11-24 用户批次：并发排队导致任务真正执行时距目标不足 2 小时，
-      // 平台拒绝。提示要可操作 —— 明确说清剩余时间与解决方式。
-      return {
-        ok: false,
-        note:
-          "距设定时间只剩 " +
-          Math.max(0, Math.floor(delta / 60000)) +
-          " 分钟，抖音要求至少 2 小时后（任务排队消耗了时间）；请选更晚的时间后重新发布",
-      };
-    if (delta > 14 * 24 * 3600_000)
-      return { ok: false, note: "抖音要求 14 天以内定时发布" };
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const text =
-      target.getFullYear() +
-      "-" +
-      pad(target.getMonth() + 1) +
-      "-" +
-      pad(target.getDate()) +
-      " " +
-      pad(target.getHours()) +
-      ":" +
-      pad(target.getMinutes());
-
-    if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-    await wc.debugger.sendCommand("DOM.enable");
-    // 1) 勾选"定时发布" label（重试等待控件渲染）
-    let switched = false;
-    for (let i = 0; i < 20 && !switched; i++) {
-      switched = await wc
-        .executeJavaScript(
-          "(()=>{const vis=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};const labels=[...document.querySelectorAll('label')].filter(vis).filter(e=>/^定时发布$/.test((e.textContent||'').trim()));const el=labels[labels.length-1];if(!el)return false;if(el.getAttribute('data-checked')==='true')return true;el.click();return el.getAttribute('data-checked')==='true'})()",
-        )
-        .catch(() => false);
-      if (!switched) await sleep(1000);
-    }
-    if (!switched)
-      return { ok: false, note: "未找到抖音「定时发布」单选控件" };
-    // 2) 等时间输入框出现
-    let timeInput: { backendNodeId: number; value: string } | undefined;
-    for (let i = 0; i < 20 && !timeInput; i++) {
-      const flat = await wc.debugger.sendCommand("DOM.getFlattenedDocument", {
-        depth: -1,
-        pierce: true,
-      });
-      const node = (flat.nodes as Array<{
-        nodeName: string;
-        backendNodeId?: number;
-        attributes?: string[];
-        nodeValue?: string;
-      }>).find((n) => {
-        if (n.nodeName !== "INPUT" || !n.backendNodeId) return false;
-        const attrs = n.attributes || [];
-        const map = new Map<string, string>();
-        for (let k = 0; k < attrs.length; k += 2)
-          map.set(attrs[k], attrs[k + 1] || "");
-        return (
-          map.get("placeholder") === "日期和时间" ||
-          map.get("format") === "yyyy-MM-dd HH:mm"
-        );
-      });
-      if (node?.backendNodeId) {
-        timeInput = { backendNodeId: node.backendNodeId, value: "" };
-        break;
-      }
-      await sleep(1000);
-    }
-    if (!timeInput)
-      return { ok: false, note: "未找到抖音定时时间输入框" };
-    // 3) CDP 真实键盘输入：focus → 全选 → 逐字输入 → Tab 失焦提交
-    await wc.debugger.sendCommand("DOM.focus", {
-      backendNodeId: timeInput.backendNodeId,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "rawKeyDown",
-      key: "a",
-      code: "KeyA",
-      windowsVirtualKeyCode: 65,
-      modifiers: 2,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: "a",
-      code: "KeyA",
-      windowsVirtualKeyCode: 65,
-      modifiers: 2,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "rawKeyDown",
-      key: "Backspace",
-      code: "Backspace",
-      windowsVirtualKeyCode: 8,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: "Backspace",
-      code: "Backspace",
-      windowsVirtualKeyCode: 8,
-    });
-    await wc.debugger.sendCommand("Input.insertText", { text });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      key: "Tab",
-      code: "Tab",
-      windowsVirtualKeyCode: 9,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: "Tab",
-      code: "Tab",
-      windowsVirtualKeyCode: 9,
-    });
-    await sleep(1500);
-    // 4) 严格回读：值必须**完全等于**目标时间。2026-11-24 用户批次实证：
-    //    Ctrl+A 没选中旧值时 insertText 把新时间**追加**成
-    //    "21:252026-11-24 22:00"，只检查非空会误判成功、平台却用错误时间。
-    let state = await this.readDouyinSchedule(wc);
-    if (!state.checked || state.value !== text) {
-      // 强重试：JS 全选 + 删除，再 insertText（最多 3 次）
-      for (let retry = 0; retry < 3 && (!state.checked || state.value !== text); retry++) {
-        await wc.executeJavaScript(
-          "(()=>{const t=[...document.querySelectorAll('input')].find(e=>e.getAttribute('placeholder')==='日期和时间'||e.getAttribute('format')==='yyyy-MM-dd HH:mm');if(!t)return;const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;setter?.call(t,'');t.dispatchEvent(new Event('input',{bubbles:true}));t.focus();t.select()})()",
-        ).catch(() => undefined);
-        await wc.debugger.sendCommand("Input.insertText", { text });
-        await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-        await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-        await sleep(1200);
-        state = await this.readDouyinSchedule(wc);
-      }
-    }
-    await writeBrowserLog("douyin-schedule-verify " + JSON.stringify({ want: text, got: state.value, checked: state.checked }));
-    if (!state.checked || state.value !== text)
-      return {
-        ok: false,
-        note: "定时时间未正确写入（目标 " + text + "，实际 " + state.value + "），已放弃，避免用错误时间发布",
-      };
-    return {
-      ok: true,
-      note: "已设为定时发布 " + state.value + "（平台到点自动发布）",
-    };
-  }
-  private async readDouyinSchedule(wc: Electron.WebContents) {
-    return (await wc
-      .executeJavaScript(
-        "(()=>{const inputs=[...document.querySelectorAll('input')];const t=inputs.find(e=>e.getAttribute('placeholder')==='日期和时间'||e.getAttribute('format')==='yyyy-MM-dd HH:mm');const l=[...document.querySelectorAll('label')].find(e=>/^定时发布$/.test((e.textContent||'').trim()));return{value:t?.value||'',checked:l?.getAttribute('data-checked')==='true'}})()",
-      )
-      .catch(() => ({ value: "", checked: false }))) as { value: string; checked: boolean };
-  }
-  /**
-   * 将 ISO 时间转成平台通用的本地 "YYYY-MM-DD HH:mm" 字符串。
-   * 各平台的日期输入框都按用户本地时区显示（抖音/小红书/快手实测一致）。
-   */
-  private formatScheduleTime(scheduledAt: string) {
-    const target = new Date(scheduledAt);
-    const pad = (n: number) => String(n).padStart(2, "0");
-    return (
-      target.getFullYear() +
-      "-" +
-      pad(target.getMonth() + 1) +
-      "-" +
-      pad(target.getDate()) +
-      " " +
-      pad(target.getHours()) +
-      ":" +
-      pad(target.getMinutes())
-    );
-  }
-  /** 用 CDP 真实键盘把一个受控 input 改成目标文本并失焦提交。 */
-  private async typeScheduleInput(
-    wc: Electron.WebContents,
-    backendNodeId: number,
-    text: string,
-  ) {
-    if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-    await wc.debugger.sendCommand("DOM.focus", { backendNodeId });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "rawKeyDown",
-      key: "a",
-      code: "KeyA",
-      windowsVirtualKeyCode: 65,
-      modifiers: 2,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: "a",
-      code: "KeyA",
-      windowsVirtualKeyCode: 65,
-      modifiers: 2,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "rawKeyDown",
-      key: "Backspace",
-      code: "Backspace",
-      windowsVirtualKeyCode: 8,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: "Backspace",
-      code: "Backspace",
-      windowsVirtualKeyCode: 8,
-    });
-    await wc.debugger.sendCommand("Input.insertText", { text });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyDown",
-      key: "Tab",
-      code: "Tab",
-      windowsVirtualKeyCode: 9,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyUp",
-      key: "Tab",
-      code: "Tab",
-      windowsVirtualKeyCode: 9,
-    });
-    await sleep(1500);
-  }
-  /**
-   * 小红书定时发布：「更多设置 → 定时发布」开关 + 时间控件。
-   *
-   * 2026-11-23 只读探针 DOM 实证：
-   *   .post-time-wrapper .custom-switch-switch .d-switch-simulator.unchecked
-   *   内含 input[type=checkbox]；注意 .custom-switch-icon 只是时钟图标，
-   *   点它不会切换开关（前两轮探测就是点了图标没生效）。
-   * 打开后需等待时间控件出现（上传未完成时不渲染）。
-   */
-  private async setXhsSchedule(
-    wc: Electron.WebContents,
-    scheduledAt: string,
-  ): Promise<{ ok: boolean; note: string }> {
-    const target = new Date(scheduledAt);
-    if (Number.isNaN(target.getTime()))
-      return { ok: false, note: "定时时间格式无效：" + scheduledAt };
-    const text = this.formatScheduleTime(scheduledAt);
-    if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-    await wc.debugger.sendCommand("DOM.enable");
-    // 1) 点 d-switch-simulator（真正开关），轮询等它变 checked
-    let switched = false;
-    for (let i = 0; i < 20 && !switched; i++) {
-      switched = await wc
-        .executeJavaScript(
-          "(()=>{const sw=document.querySelector('.post-time-wrapper .d-switch-simulator');if(!sw)return false;if(!sw.classList.contains('unchecked'))return true;sw.click();return !sw.classList.contains('unchecked')})()",
-        )
-        .catch(() => false);
-      if (!switched) await sleep(1000);
-    }
-    if (!switched)
-      return { ok: false, note: "未找到小红书「定时发布」开关" };
-    // 2) 等时间控件出现（上传未完成时不会渲染）。用 JS focus +
-    //    CDP Input.insertText，不依赖 backendNodeId（多 frame 查询不稳）。
-    let focused = false;
-    for (let i = 0; i < 30 && !focused; i++) {
-      focused = await wc
-        .executeJavaScript(
-          "(()=>{const el=document.querySelector('.post-time-wrapper .date-picker-container input');if(!el)return false;el.focus();el.select?.();return document.activeElement===el})()",
-        )
-        .catch(() => false);
-      if (!focused) await sleep(1000);
-    }
-    if (!focused)
-      return {
-        ok: false,
-        note: "定时开关已打开但未找到时间输入框（视频可能仍在上传）",
-      };
-    // 3) CDP 真实键盘输入（焦点已在 input 上）
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "rawKeyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2,
-    });
-    await wc.debugger.sendCommand("Input.insertText", { text });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9,
-    });
-    await sleep(1500);
-    let state = await wc
-      .executeJavaScript(
-        "(()=>{const sw=document.querySelector('.post-time-wrapper .d-switch-simulator');const el=document.querySelector('.post-time-wrapper .date-picker-container input');return{checked:sw?!sw.classList.contains('unchecked'):false,value:el?.value||''}})()",
-      )
-      .catch(() => ({ checked: false, value: "" }));
-    if (!state?.checked || state?.value !== text) {
-      for (let retry = 0; retry < 3 && (!state?.checked || state?.value !== text); retry++) {
-        await wc.executeJavaScript("(()=>{const el=document.querySelector('.post-time-wrapper .date-picker-container input');if(!el)return;const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;setter?.call(el,'');el.dispatchEvent(new Event('input',{bubbles:true}));el.focus();el.select?.()})()").catch(() => undefined);
-        await wc.debugger.sendCommand("Input.insertText", { text });
-        await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-        await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-        await sleep(1200);
-        state = await wc.executeJavaScript("(()=>{const sw=document.querySelector('.post-time-wrapper .d-switch-simulator');const el=document.querySelector('.post-time-wrapper .date-picker-container input');return{checked:sw?!sw.classList.contains('unchecked'):false,value:el?.value||''}})()").catch(() => ({ checked: false, value: "" }));
-      }
-    }
-    await writeBrowserLog("xiaohongshu-schedule-verify " + JSON.stringify({ want: text, got: state?.value, checked: state?.checked }));
-    if (!state?.checked || state?.value !== text)
-      return {
-        ok: false,
-        note: "定时时间未正确写入（目标 " + text + "，实际 " + String(state?.value) + "），已放弃，避免用错误时间发布",
-      };
-    return {
-      ok: true,
-      note: "已设为定时发布 " + state.value + "（平台到点自动发布）",
-    };
-  }
-  /**
-   * 快手定时发布：「发布设置 → 发布时间」antd radio + 日期输入框。
-   *
-   * 2026-11-23 只读探针 DOM 实证：
-   *   label.ant-radio-wrapper 文本"立即发布"(value=1,checked)/"定时发布"
-   *   (value=2)；选中后 input[placeholder="选择日期时间"] 从 readonly
-   *   变为可编辑（上传未完成时为 readonly，故设置前需等上传完成）。
-   */
-  private async setKuaishouSchedule(
-    wc: Electron.WebContents,
-    scheduledAt: string,
-  ): Promise<{ ok: boolean; note: string }> {
-    const target = new Date(scheduledAt);
-    if (Number.isNaN(target.getTime()))
-      return { ok: false, note: "定时时间格式无效：" + scheduledAt };
-    const text = this.formatScheduleTime(scheduledAt);
-    if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-    await wc.debugger.sendCommand("DOM.enable");
-    // 1) 点"定时发布" radio（轮询等待）
-    let switched = false;
-    for (let i = 0; i < 20 && !switched; i++) {
-      switched = await wc
-        .executeJavaScript(
-          "(()=>{const ls=[...document.querySelectorAll('label.ant-radio-wrapper')].filter(e=>/^定时发布/.test((e.textContent||'').trim()));const el=ls[ls.length-1];if(!el)return false;const input=el.querySelector('input');if(input?.checked)return true;el.click();return !!el.querySelector('input')?.checked})()",
-        )
-        .catch(() => false);
-      if (!switched) await sleep(1000);
-    }
-    if (!switched)
-      return { ok: false, note: "未找到快手「定时发布」单选控件" };
-    // 2) antd DatePicker 的 input 初始是 readonly，**必须先真实点击**
-    //    才会解除 readonly 并激活输入（2026-11-24 实证：点击前 readonly
-    //    =true，点击后 readonly=false）。因此先找坐标 → CDP 鼠标点击 →
-    //    再 JS focus + select。
-    let focused = false;
-    for (let i = 0; i < 40 && !focused; i++) {
-      const box = await wc
-        .executeJavaScript(
-          "(()=>{const el=[...document.querySelectorAll('input')].find(e=>e.getAttribute('placeholder')==='选择日期时间');if(!el)return null;el.scrollIntoView({block:'center'});const r=el.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)}})()",
-        )
-        .catch(() => null);
-      if (box) {
-        await wc.debugger.sendCommand("Input.dispatchMouseEvent", {
-          type: "mouseMoved", x: box.x, y: box.y,
-        });
-        await wc.debugger.sendCommand("Input.dispatchMouseEvent", {
-          type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount: 1,
-        });
-        await sleep(120);
-        await wc.debugger.sendCommand("Input.dispatchMouseEvent", {
-          type: "mouseReleased", x: box.x, y: box.y, button: "left", buttons: 0, clickCount: 1,
-        });
-        await sleep(500);
-        focused = await wc
-          .executeJavaScript(
-            "(()=>{const el=[...document.querySelectorAll('input')].find(e=>e.getAttribute('placeholder')==='选择日期时间');if(!el||el.hasAttribute('readonly'))return false;el.focus();el.select?.();return document.activeElement===el})()",
-          )
-          .catch(() => false);
-      }
-      if (!focused) await sleep(1500);
-    }
-    if (!focused)
-      return { ok: false, note: "快手日期输入框点击后仍未激活（视频可能仍在上传）" };
-    // 3) CDP 真实键盘输入
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "rawKeyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2,
-    });
-    await wc.debugger.sendCommand("Input.insertText", { text });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9,
-    });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", {
-      type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9,
-    });
-    await sleep(1500);
-    let state = await this.readKuaishouSchedule(wc);
-    if (!state.checked || state.value !== text) {
-      // 2026-11-24 事故：回读只查非空 → 平台保存了打开开关时的默认值
-      // （当前+1h），与目标不符。强重试直到完全一致。
-      for (let retry = 0; retry < 3 && (!state.checked || state.value !== text); retry++) {
-        const hit = await wc.executeJavaScript("(()=>{const e=[...document.querySelectorAll('input')].find(x=>x.getAttribute('placeholder')==='选择日期时间');if(!e)return false;const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;setter?.call(e,'');e.dispatchEvent(new Event('input',{bubbles:true}));e.focus();e.select?.();return true})()").catch(() => false);
-        if (!hit) break;
-        await wc.debugger.sendCommand("Input.insertText", { text });
-        await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-        await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-        await sleep(1200);
-        state = await this.readKuaishouSchedule(wc);
-      }
-    }
-    await writeBrowserLog("kuaishou-schedule-verify " + JSON.stringify({ want: text, got: state.value, checked: state.checked }));
-    if (!state.checked || state.value !== text)
-      return {
-        ok: false,
-        note: "定时时间未正确写入（目标 " + text + "，实际 " + state.value + "），已放弃，避免用错误时间发布",
-      };
-    return {
-      ok: true,
-      note: "已设为定时发布 " + state.value + "（平台到点自动发布）",
-    };
-  }
-  private async readKuaishouSchedule(wc: Electron.WebContents) {
-    return (await wc
-      .executeJavaScript(
-        "(()=>{const el=[...document.querySelectorAll('input')].find(e=>e.getAttribute('placeholder')==='选择日期时间');const l=[...document.querySelectorAll('label.ant-radio-wrapper')].find(e=>/^定时发布/.test((e.textContent||'').trim()));return{value:el?.value||'',checked:!!l?.querySelector('input')?.checked}})()",
-      )
-      .catch(() => ({ value: "", checked: false }))) as { value: string; checked: boolean };
-  }
-  /**
-   * B站定时发布：编辑页「定时发布」开关（.time-container .switch-container，
-   * 2026-11-24 DOM 取证；平台规则"最早≥5分钟、最晚≤15天"）。
-   * 注意：B站发文量大时会被短信验证弹窗挡住（input.sms-cell），此时
-   * 开关点不动 —— 明确告知用户，不做无效空等。
-   */
-  private async setBilibiliSchedule(
-    wc: Electron.WebContents,
-    scheduledAt: string,
-  ): Promise<{ ok: boolean; note: string }> {
-    const target = new Date(scheduledAt);
-    if (Number.isNaN(target.getTime()))
-      return { ok: false, note: "定时时间格式无效：" + scheduledAt };
-    const delta = target.getTime() - Date.now();
-    if (delta < 5 * 60_000)
-      return { ok: false, note: "B站要求至少 5 分钟后定时发布" };
-    if (delta > 15 * 24 * 3600_000)
-      return { ok: false, note: "B站要求 15 天以内定时发布" };
-    const text = this.formatScheduleTime(scheduledAt);
-    // 短信验证弹窗挡住时不做无效操作
-    const blocked = await wc
-      .executeJavaScript(
-        "!!document.querySelector('input.sms-cell')&&/请完成短信验证/.test(document.body?.innerText||'')",
-      )
-      .catch(() => false);
-    if (blocked)
-      return {
-        ok: false,
-        note: "B站触发短信验证（input.sms-cell），请先手动完成验证再重新发布",
-      };
-    if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-    // 1) 点定时开关（可能被风控遮挡，最多 10 轮）
-    let on = false;
-    for (let i = 0; i < 10 && !on; i++) {
-      const box = await wc
-        .executeJavaScript(
-          "(()=>{const el=document.querySelector('.time-container .switch-container');if(!el)return null;el.scrollIntoView({block:'center'});const r=el.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),on:!!el.querySelector('.switch-roll[class*=on]')||!!el.closest('.is-on')}})()",
-        )
-        .catch(() => null);
-      if (!box) { await sleep(1000); continue; }
-      if (box.on) { on = true; break; }
-      await wc.debugger.sendCommand("Input.dispatchMouseEvent", { type: "mouseMoved", x: box.x, y: box.y });
-      await wc.debugger.sendCommand("Input.dispatchMouseEvent", { type: "mousePressed", x: box.x, y: box.y, button: "left", buttons: 1, clickCount: 1 });
-      await sleep(120);
-      await wc.debugger.sendCommand("Input.dispatchMouseEvent", { type: "mouseReleased", x: box.x, y: box.y, button: "left", buttons: 0, clickCount: 1 });
-      await sleep(1000);
-      on = await wc
-        .executeJavaScript(
-          "(()=>{const el=document.querySelector('.time-container .switch-container');return !!(el&&(el.querySelector('.switch-roll[class*=on]')||el.closest('.is-on')||el.className.includes('active'))}||/定时发布时间|预约发布时间/.test(document.querySelector('.time-container')?.innerText||'')})()",
-        )
-        .catch(() => false);
-    }
-    if (!on)
-      return { ok: false, note: "未找到或无法打开 B站定时发布开关（可能被短信验证遮挡）" };
-    // 2) 找时间输入框（控件结构未完全取证：风控挡住探测），通用匹配
-    let found = false;
-    for (let i = 0; i < 20 && !found; i++) {
-      found = await wc
-        .executeJavaScript(
-          "(()=>{const t=document.querySelector('.time-container');if(!t)return false;const ins=[...t.querySelectorAll('input')].filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.type!=='checkbox'});const el=ins[0];if(!el)return false;el.focus();el.select?.();return document.activeElement===el})()",
-        )
-        .catch(() => false);
-      if (!found) await sleep(1000);
-    }
-    if (!found)
-      return { ok: false, note: "定时开关已打开但未找到时间输入框" };
-    // 3) 真实键盘输入 + 严格回读（同抖音/快手事故教训）
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2 });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2 });
-    await wc.debugger.sendCommand("Input.insertText", { text });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-    await sleep(1500);
-    const got = await wc
-      .executeJavaScript(
-        "(()=>{const t=document.querySelector('.time-container');const el=[...(t?.querySelectorAll('input')||[])].find(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.type!=='checkbox'});return el?.value||''})()",
-      )
-      .catch(() => "");
-    await writeBrowserLog("bilibili-schedule-verify " + JSON.stringify({ want: text, got }));
-    if (got !== text)
-      return { ok: false, note: "定时时间未正确写入（目标 " + text + "，实际 " + got + "），已放弃" };
-    return { ok: true, note: "已设为定时发布 " + got + "（平台到点自动发布）" };
-  }
-  /**
-   * 头条定时发布（2026-11-24 取证）：页面明示"竖版视频…不支持…
-   * 定时等功能"，竖版无法定时；横版才有定时控件。控件 DOM 未完整
-   * 取证（探测时全是竖版草稿），这里通用搜索"定时发布"开关，找不到
-   * 就明确报错，绝不静默按立即发布。
-   */
-  private async setToutiaoSchedule(
-    wc: Electron.WebContents,
-    scheduledAt: string,
-  ): Promise<{ ok: boolean; note: string }> {
-    const target = new Date(scheduledAt);
-    if (Number.isNaN(target.getTime()))
-      return { ok: false, note: "定时时间格式无效：" + scheduledAt };
-    const body = await wc
-      .executeJavaScript("document.body?.innerText||''")
-      .catch(() => "");
-    if (/竖版视频[^\n]*不支持[^\n]*定时|不支持[^\n]*定时/.test(body))
-      return {
-        ok: false,
-        note: "当前视频为竖版（9:16），头条平台明示竖版不支持定时发布；请用横版视频或改为立即发布",
-      };
-    const text = this.formatScheduleTime(scheduledAt);
-    if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-    // 通用搜索"定时发布"开关（checkbox/switch）
-    let toggled = false;
-    for (let i = 0; i < 15 && !toggled; i++) {
-      toggled = await wc
-        .executeJavaScript(
-          "(()=>{const all=[...document.querySelectorAll('*')];const el=all.find(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&/^定时发布$/.test((e.textContent||'').trim())&&e.children.length<3});if(!el)return false;const cb=el.querySelector('input[type=checkbox],[role=switch]')||el.closest('label')?.querySelector('input[type=checkbox]');if(cb){if(cb.checked)return true;cb.click();return !!cb.checked}const sib=el.parentElement?.querySelector('[class*=switch]');if(sib){sib.click();return true}return false})()",
-        )
-        .catch(() => false);
-      if (!toggled) await sleep(1000);
-    }
-    if (!toggled)
-      return { ok: false, note: "未找到头条定时发布开关（横版视频才有此功能）" };
-    // 找时间输入 + 严格回读
-    let found = false;
-    for (let i = 0; i < 15 && !found; i++) {
-      found = await wc
-        .executeJavaScript(
-          "(()=>{const ins=[...document.querySelectorAll('input')].filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.type==='text'&&(/时间|日期/.test(e.getAttribute('placeholder')||'')||!!e.getAttribute('format'))});const el=ins[ins.length-1];if(!el)return false;el.focus();el.select?.();return document.activeElement===el})()",
-        )
-        .catch(() => false);
-      if (!found) await sleep(1000);
-    }
-    if (!found) return { ok: false, note: "定时开关已打开但未找到时间输入框" };
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2 });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", windowsVirtualKeyCode: 65, modifiers: 2 });
-    await wc.debugger.sendCommand("Input.insertText", { text });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-    await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
-    await sleep(1500);
-    const got = await wc
-      .executeJavaScript(
-        "(()=>{const ins=[...document.querySelectorAll('input')].filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.type==='text'&&(/时间|日期/.test(e.getAttribute('placeholder')||'')||!!e.getAttribute('format'))});return ins[ins.length-1]?.value||''})()",
-      )
-      .catch(() => "");
-    await writeBrowserLog("toutiao-schedule-verify " + JSON.stringify({ want: text, got }));
-    if (got !== text)
-      return { ok: false, note: "定时时间未正确写入（目标 " + text + "，实际 " + got + "），已放弃" };
-    return { ok: true, note: "已设为定时发布 " + got + "（平台到点自动发布）" };
   }
   /**
    * 自测专用：删除刚发布的测试作品（仅抖音）。
@@ -7292,68 +5855,16 @@ export class BrowserManager {
       this.xhsOrigins.set(account.id, xhsOriginFromUrl(url));
     const configPlugin = getConfigPlugin(account.platform);
     if (configPlugin) return evaluatePluginLogin(wc, configPlugin);
+    const plugin = getBuiltinPlatformPlugin(account.platform);
     try {
-      const result = await wc.executeJavaScript(
+      const base = (await wc.executeJavaScript(
         "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const bodyText=document.body?.innerText||'';const text=bodyText.slice(0,12000);const selectors=['[class*=user-name]','[class*=username]','[class*=nickname]','[class*=account-name]','[class*=userName]','[class*=nickName]'];let name='';for(const selector of selectors){const node=[...document.querySelectorAll(selector)].find(visible);const value=node?.textContent?.trim();if(value&&value.length>1&&value.length<40){name=value;break}}const loginRoots=[...document.querySelectorAll('main#login-form,.login-box-container,[class*=login-box],[class*=login-container],[class*=qrcode],[class*=qr-code]')].filter(visible);const visibleLogin=loginRoots.length>0||[...document.querySelectorAll('img[alt*=qrcode i],img[src*=qrcode i]')].some(visible);const loginText=/扫码登录|手机号登录|验证码登录|QQ登录|微信登录|APP扫一扫登录/.test(text);return{name,visibleLogin,loginText,text}})()",
-      );
-      const stableKuaishouName =
-        account.platform === "kuaishou"
-          ? await wc
-              .executeJavaScript(
-                "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const invalid=/^(首页|内容管理|互动管理|数据中心|发布作品|创作服务|其他服务|快手|登录|注册|设置|消息|数据|作品|管理)$/;const selectors=['header [class*=name]','header [class*=nickname]','header [class*=user]','aside [class*=name]','[class*=user-info] [class*=name]','[class*=userInfo] [class*=name]','[data-testid*=user]','[data-testid*=nickname]'];for(const selector of selectors){for(const node of document.querySelectorAll(selector)){if(!visible(node))continue;const value=(node.textContent||'').trim().replace(/\\s+/g,' ');if(value.length>1&&value.length<30&&!invalid.test(value)&&!/[|｜]/.test(value)&&!/(发布|内容|数据|作品|管理|设置|登录|平台)/.test(value))return value}}return ''})()",
-              )
-              .catch(() => "")
-          : "";
-      let loggedIn = false;
-      if (account.platform === "kuaishou")
-        loggedIn = host === "cp.kuaishou.com" && !result.visibleLogin;
-      if (account.platform === "douyin")
-        loggedIn =
-          host === "creator.douyin.com" &&
-          !result.visibleLogin &&
-          !result.loginText;
-      if (account.platform === "xiaohongshu")
-        loggedIn =
-          (host === "creator.xiaohongshu.com" ||
-            host === "creator.rednote.com") &&
-          !result.visibleLogin;
-      if (account.platform === "weixin")
-        loggedIn = (() => {
-          const pathname = (() => {
-            try {
-              return new URL(url).pathname;
-            } catch {
-              return "";
-            }
-          })();
-          const workspaceRoute = /^\/platform(?:\/|$)/.test(pathname);
-          const workspaceText =
-            /发表视频|内容管理|数据概览|动态管理|视频号助手|创作管理|数据中心/.test(
-              result.text,
-            );
-          return (
-            host === "channels.weixin.qq.com" &&
-            !result.visibleLogin &&
-            !result.loginText &&
-            (workspaceRoute || workspaceText)
-          );
-        })();
-      if (account.platform === "toutiao")
-        loggedIn =
-          /mp.toutiao.com$/.test(host) &&
-          !result.visibleLogin &&
-          !result.loginText;
-      if (account.platform === "bilibili")
-        loggedIn =
-          host === "member.bilibili.com" &&
-          !result.visibleLogin &&
-          !result.loginText;
-      if (account.platform === "qqmedia")
-        loggedIn =
-          host === "om.qq.com" &&
-          !result.visibleLogin &&
-          !result.loginText &&
-          /内容管理|发布|数据/.test(result.text);
+      )) as {
+        name: string;
+        visibleLogin: boolean;
+        loginText: boolean;
+        text: string;
+      };
       // 平台把未登录用户重定向到 /login 等页面时，DOM 文案判定可能漏判
       // （2026-11-10 头条实证：mp.toutiao.com/login/?redirect_url=...
       // 被 getLoginState 判为已登录，随后在登录页傻等 3 分钟找上传控件，
@@ -7365,18 +5876,30 @@ export class BrowserManager {
           return "";
         }
       })();
+      let loggedIn = false;
+      let name = base.name;
+      if (plugin) {
+        const decision = await plugin.evaluateLogin({
+          wc,
+          url,
+          host,
+          pathname: currentPath,
+          base,
+        });
+        loggedIn = decision.loggedIn;
+        if (decision.name !== undefined) name = decision.name;
+      }
       if (/^\/(login|passport|signin|auth)(\/|$)/i.test(currentPath))
         loggedIn = false;
       return {
         loggedIn,
         pending:
           !loggedIn &&
-          (result.visibleLogin ||
-            result.loginText ||
+          (base.visibleLogin ||
+            base.loginText ||
             /login|passport|signin|auth/i.test(url) ||
-            result.text.trim().length < 20),
-        name:
-          account.platform === "kuaishou" ? stableKuaishouName : result.name,
+            base.text.trim().length < 20),
+        name,
       };
     } catch {
       return { loggedIn: false, pending: false, name: "" };
