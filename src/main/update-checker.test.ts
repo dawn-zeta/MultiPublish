@@ -203,3 +203,103 @@ test("Atom feed rejects invalid or empty feeds", () => {
     /还没有发布/,
   );
 });
+
+test("macOS payload picks the dmg matching the current architecture", () => {
+  const macAssets = [
+    {
+      name: "MultiPublish-Setup-0.2.0.exe",
+      browser_download_url:
+        "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-Setup-0.2.0.exe",
+      size: 119012232,
+    },
+    {
+      name: "MultiPublish-macOS-0.2.0-arm64.dmg.blockmap",
+      browser_download_url:
+        "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-macOS-0.2.0-arm64.dmg.blockmap",
+      size: 100,
+    },
+    {
+      name: "MultiPublish-macOS-0.2.0-x64.dmg",
+      browser_download_url:
+        "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-macOS-0.2.0-x64.dmg",
+      size: 111000000,
+    },
+    {
+      name: "MultiPublish-macOS-0.2.0-arm64.dmg",
+      browser_download_url:
+        "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-macOS-0.2.0-arm64.dmg",
+      size: 108000000,
+    },
+    {
+      name: "MultiPublish-macOS-0.2.0-arm64.zip",
+      browser_download_url:
+        "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-macOS-0.2.0-arm64.zip",
+      size: 107000000,
+    },
+  ];
+  const now = new Date("2026-12-21T13:00:00Z");
+  const arm = parseReleasePayload(release({ assets: macAssets }), "0.1.68", now, {
+    platform: "darwin",
+    arch: "arm64",
+  });
+  assert.equal(
+    arm.downloadUrl,
+    "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-macOS-0.2.0-arm64.dmg",
+  );
+  assert.equal(arm.downloadSize, 108000000);
+  const x64 = parseReleasePayload(release({ assets: macAssets }), "0.1.68", now, {
+    platform: "darwin",
+    arch: "x64",
+  });
+  assert.equal(
+    x64.downloadUrl,
+    "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-macOS-0.2.0-x64.dmg",
+  );
+  assert.equal(x64.downloadSize, 111000000);
+});
+
+test("macOS payload falls back to zip when no dmg exists", () => {
+  const result = parseReleasePayload(
+    release({
+      assets: [
+        {
+          name: "MultiPublish-macOS-0.2.0-x64.zip",
+          browser_download_url:
+            "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-macOS-0.2.0-x64.zip",
+          size: 106000000,
+        },
+        {
+          name: "MultiPublish-macOS-0.2.0-arm64.zip",
+          browser_download_url:
+            "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-macOS-0.2.0-arm64.zip",
+          size: 105000000,
+        },
+      ],
+    }),
+    "0.1.68",
+    new Date("2026-12-21T13:00:00Z"),
+    { platform: "darwin", arch: "arm64" },
+  );
+  assert.match(result.downloadUrl ?? "", /arm64\.zip$/);
+  assert.equal(result.downloadSize, 105000000);
+});
+
+test("macOS Atom feed points at the dmg matching the current architecture", () => {
+  const now = new Date("2026-12-21T13:00:00Z");
+  const arm64 = parseReleaseFeed(releaseFeed("notes"), "0.1.68", now, {
+    platform: "darwin",
+    arch: "arm64",
+  });
+  assert.equal(
+    arm64.downloadUrl,
+    "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-macOS-0.2.0-arm64.dmg",
+  );
+  const x64 = parseReleaseFeed(releaseFeed("notes"), "0.1.68", now, {
+    platform: "darwin",
+    arch: "x64",
+  });
+  assert.equal(
+    x64.downloadUrl,
+    "https://github.com/dawn-zeta/MultiPublish/releases/download/v0.2.0/MultiPublish-macOS-0.2.0-x64.dmg",
+  );
+});

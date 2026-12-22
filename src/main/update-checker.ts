@@ -14,6 +14,15 @@ export interface UpdateAssetInfo {
   size: number;
 }
 
+export interface UpdateTarget {
+  platform?: string;
+  arch?: string;
+}
+
+function macArchName(arch: string | undefined): "arm64" | "x64" {
+  return arch === "arm64" ? "arm64" : "x64";
+}
+
 /** 去掉前缀 v、预发布后缀（-beta 等），只保留数字版本段 */
 export function normalizeVersion(input: string): string {
   const raw = String(input ?? "")
@@ -40,13 +49,15 @@ export function compareVersions(a: string, b: string): number {
 }
 
 /**
- * 解析 GitHub releases/latest 响应。只信任 https 下载地址与
- * MultiPublish-Setup-*.exe 安装包资产；tag_name 缺失等异常数据直接抛错。
+ * 解析 GitHub releases/latest 响应。只信任 https 下载地址：
+ * Windows 取 MultiPublish-Setup-*.exe 安装包资产，macOS 按架构取
+ * MultiPublish-macOS-<version>-<arch>.dmg（没有 dmg 时退回 zip）。
  */
 export function parseReleasePayload(
   payload: unknown,
   currentVersion: string,
   now: Date = new Date(),
+  target: UpdateTarget = {},
 ): UpdateCheckSuccess {
   if (!payload || typeof payload !== "object" || Array.isArray(payload))
     throw new Error("GitHub 返回的数据格式无效");
@@ -76,13 +87,39 @@ export function parseReleasePayload(
           : 0,
     });
   }
-  const exeAssets = assets.filter(
-    (asset) =>
-      /\.exe$/i.test(asset.name) && !/uninstaller/i.test(asset.name),
-  );
-  const installer =
-    exeAssets.find((asset) => /^MultiPublish-Setup-/i.test(asset.name)) ??
-    exeAssets[0];
+  const platform = target.platform ?? process.platform;
+  const arch = target.arch ?? process.arch;
+  let installer: UpdateAssetInfo | undefined;
+  if (platform === "darwin") {
+    const archName = macArchName(arch);
+    const preferred = `MultiPublish-macOS-${normalizeVersion(tag)}-${archName}.dmg`;
+    const dmgAssets = assets.filter(
+      (asset) => /\.dmg$/i.test(asset.name) && /^MultiPublish-macOS-/i.test(asset.name),
+    );
+    installer =
+      dmgAssets.find((asset) => asset.name === preferred) ??
+      dmgAssets.find((asset) =>
+        asset.name.toLowerCase().endsWith(`-${archName}.dmg`),
+      ) ??
+      dmgAssets[0];
+    if (!installer) {
+      const zipAssets = assets.filter(
+        (asset) => /\.zip$/i.test(asset.name) && /^MultiPublish-macOS-/i.test(asset.name),
+      );
+      installer =
+        zipAssets.find((asset) =>
+          asset.name.toLowerCase().endsWith(`-${archName}.zip`),
+        ) ?? zipAssets[0];
+    }
+  } else {
+    const exeAssets = assets.filter(
+      (asset) =>
+        /\.exe$/i.test(asset.name) && !/uninstaller/i.test(asset.name),
+    );
+    installer =
+      exeAssets.find((asset) => /^MultiPublish-Setup-/i.test(asset.name)) ??
+      exeAssets[0];
+  }
   const latestVersion = normalizeVersion(tag);
   const htmlUrl =
     typeof record.html_url === "string" &&
@@ -170,13 +207,14 @@ function isPrereleaseTag(tag: string): boolean {
 
 /**
  * 解析 GitHub releases.atom 订阅。条目按发布时间倒序，跳过预发布，
- * 用 tag 拼出安装包下载地址（electron-builder 产物名固定为
- * MultiPublish-Setup-<version>.exe），并把 HTML 说明转为纯文本。
+ * 用 tag 拼出安装包下载地址（Windows 为 MultiPublish-Setup-<version>.exe，
+ * macOS 为 MultiPublish-macOS-<version>-<arch>.dmg），并把 HTML 说明转为纯文本。
  */
 export function parseReleaseFeed(
   xml: string,
   currentVersion: string,
   now: Date = new Date(),
+  target: UpdateTarget = {},
 ): UpdateCheckSuccess {
   if (typeof xml !== "string" || !/<feed\b/i.test(xml))
     throw new Error("GitHub 返回的 Release 订阅格式无效");
@@ -217,7 +255,12 @@ export function parseReleaseFeed(
     /^https:\/\/github\.com\//i.test(latest.link)
       ? latest.link
       : `https://github.com/${UPDATE_REPO}/releases/tag/${encodeURIComponent(latest.tag)}`;
-  const installerName = `MultiPublish-Setup-${latestVersion}.exe`;
+  const platform = target.platform ?? process.platform;
+  const arch = target.arch ?? process.arch;
+  const installerName =
+    platform === "darwin"
+      ? `MultiPublish-macOS-${latestVersion}-${macArchName(arch)}.dmg`
+      : `MultiPublish-Setup-${latestVersion}.exe`;
   return {
     ok: true,
     currentVersion: normalizeVersion(currentVersion),
