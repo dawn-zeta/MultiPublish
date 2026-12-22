@@ -1,0 +1,90 @@
+name: Build macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare ffmpeg binary for target arch
+        run: |
+          set -euo pipefail
+          rm -f node_modules/ffmpeg-static/ffmpeg
+          npm_config_arch=${{ matrix.arch }} node node_modules/ffmpeg-static/install.js
+          chmod +x node_modules/ffmpeg-static/ffmpeg
+
+      - name: Build app
+        run: npm run build
+
+      - name: Package macOS installer
+        run: npx electron-builder --mac --${{ matrix.arch }} --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - name: Verify package
+        run: |
+          set -euo pipefail
+          FILE_ARCH="${{ matrix.arch }}"
+          if [ "$FILE_ARCH" = "x64" ]; then FILE_ARCH="x86_64"; fi
+          APP=$(find release -maxdepth 3 -name "MultiPublish.app" -type d | head -n 1)
+          test -d "$APP"
+          FF="$APP/Contents/Resources/ffmpeg/ffmpeg"
+          test -f "$FF"
+          test -x "$FF"
+          lipo -archs "$FF" | grep -qw "$FILE_ARCH"
+          lipo -archs "$APP/Contents/MacOS/MultiPublish" | grep -qw "$FILE_ARCH"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv "$APP" 2>&1 | grep -q "Signature=adhoc"
+          for f in release/*.dmg; do hdiutil verify "$f"; done
+          for f in release/*.zip; do unzip -tq "$f"; done
+          ls -lh release/*.dmg release/*.zip
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MultiPublish-macOS-${{ matrix.arch }}
+          path: |
+            release/*.dmg
+            release/*.zip
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="v$(node -p "require('./package.json').version")"
+          gh release upload "$TAG" dist/*.dmg dist/*.zip --clobber --repo "${{ github.repository }}"

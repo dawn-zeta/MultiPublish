@@ -11,7 +11,8 @@
     "build": "electron-vite build",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test src/main/persistent-store.test.mjs src/main/ffmpeg.test.ts src/main/publish-verification.test.ts src/main/plugin-config.test.ts src/main/update-checker.test.ts src/main/platforms/platforms.test.ts",
-    "dist": "npm run build && electron-builder --win nsis"
+    "dist": "npm run build && electron-builder --win nsis",
+    "dist:mac": "npm run build && electron-builder --mac --publish never"
   },
   "dependencies": {
     "@ant-design/icons": "^6.1.0",
@@ -44,13 +45,9 @@
       "dist-electron/**/*",
       "package.json",
       "!node_modules/ffmpeg-static/ffmpeg.exe",
-      "!node_modules/ffmpeg-static/ffmpeg.exe.*"
-    ],
-    "extraResources": [
-      {
-        "from": "node_modules/ffmpeg-static/ffmpeg.exe",
-        "to": "ffmpeg/ffmpeg.exe"
-      }
+      "!node_modules/ffmpeg-static/ffmpeg.exe.*",
+      "!node_modules/ffmpeg-static/ffmpeg",
+      "!node_modules/ffmpeg-static/ffmpeg.*"
     ],
     "electronLanguages": [
       "zh-CN",
@@ -61,7 +58,30 @@
       "target": [
         "nsis"
       ],
-      "artifactName": "MultiPublish-Setup-${version}.${ext}"
+      "artifactName": "MultiPublish-Setup-${version}.${ext}",
+      "extraResources": [
+        {
+          "from": "node_modules/ffmpeg-static/ffmpeg.exe",
+          "to": "ffmpeg/ffmpeg.exe"
+        }
+      ]
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.productivity",
+      "artifactName": "MultiPublish-macOS-${version}-${arch}.${ext}",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "extraResources": [
+        {
+          "from": "node_modules/ffmpeg-static/ffmpeg",
+          "to": "ffmpeg/ffmpeg"
+        }
+      ]
     },
     "nsis": {
       "oneClick": false,

@@ -1139,7 +1139,16 @@ else
     }
   });
 app.whenReady().then(async () => {
-  Menu.setApplicationMenu(null);
+  // macOS 必须保留标准菜单，否则输入框无法使用 Cmd+C / Cmd+V 等编辑快捷键
+  Menu.setApplicationMenu(
+    process.platform === "darwin"
+      ? Menu.buildFromTemplate([
+          { role: "appMenu" },
+          { role: "editMenu" },
+          { role: "windowMenu" },
+        ])
+      : null,
+  );
   await loadPlugins();
   if (await runCoverSelfTest()) return;
   const recovery = await store.load();
