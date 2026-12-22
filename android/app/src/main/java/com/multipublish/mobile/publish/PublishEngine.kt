@@ -12,6 +12,7 @@ import com.multipublish.mobile.data.PublishOutcome
 import com.multipublish.mobile.data.PublishTask
 import com.multipublish.mobile.data.TaskStatus
 import com.multipublish.mobile.platform.PlatformPlugin
+import com.multipublish.mobile.platform.PlatformPluginConfig
 import com.multipublish.mobile.platform.Platforms
 import com.multipublish.mobile.platform.formatScheduleTime
 import com.multipublish.mobile.platform.titleForPlatform
@@ -53,12 +54,13 @@ class PublishEngine(
     }
 
     suspend fun run(): PublishOutcome = withContext(Dispatchers.Main.immediate) {
-        val plugin = Platforms.plugin(task.platformId)
-        if (plugin == null) {
-            mark(TaskStatus.FAILED, "失败", "未知平台：${task.platformId}")
+        val builtin = Platforms.plugin(task.platformId)
+        val config = Platforms.config(task.platformId)
+        val def = builtin?.def ?: Platforms.get(task.platformId)
+        if (def == null || (builtin == null && config == null)) {
+            mark(TaskStatus.FAILED, "失败", "平台插件未安装或已失效：${task.platformId}")
             return@withContext PublishOutcome.FAILED
         }
-        val def = plugin.def
         val account = AppRepository.accountById(task.accountId)
         if (account == null) {
             mark(TaskStatus.MANUAL_REQUIRED, "需人工处理", "账号已删除，可使用下方「手机 App 发布」或重新创建任务")
@@ -79,7 +81,11 @@ class PublishEngine(
             val web = ManagedWebView(activity, account.profileName, DomScript.helper(appContext, def.id))
             mw = web
             container?.addView(web.webView)
-            outcome = execute(plugin, account, videoUri, web)
+            outcome = if (config != null) {
+                executeConfig(config, account, videoUri, web)
+            } else {
+                execute(builtin!!, account, videoUri, web)
+            }
         } catch (e: CancellationException) {
             AppRepository.appendLog(task.id, "任务已中止")
             mark(TaskStatus.CANCELED, "已取消", "用户中止了发布队列")
@@ -107,6 +113,62 @@ class PublishEngine(
             }
         }
         outcome
+    }
+
+    private suspend fun executeConfig(
+        plugin: PlatformPluginConfig,
+        account: Account,
+        videoUri: Uri,
+        web: ManagedWebView,
+    ): PublishOutcome {
+        stage("准备发布", "正在准备${plugin.name}发布任务…")
+        log("正在准备${plugin.name}发布任务…")
+        if (draft.scheduledAt > 0L) {
+            throw PublishException("[${plugin.name}] 自定义插件暂不支持定时发布，请取消定时时间后重新发布")
+        }
+        if ("video" !in plugin.contentTypes) {
+            val msg = "${plugin.name}插件未声明支持视频发布"
+            log(msg)
+            mark(TaskStatus.MANUAL_REQUIRED, "需人工处理", msg)
+            return PublishOutcome.MANUAL_REQUIRED
+        }
+        stage("打开创作平台", "正在进入${plugin.name}发布页面")
+        log("正在进入${plugin.name}发布页面")
+        var loaded = false
+        var lastFailure = "加载超时"
+        for (attempt in 1..3) {
+            log("加载发布页（第 $attempt 次）：${plugin.publishUrl}")
+            loaded = web.loadUrlAndWait(plugin.publishUrl, 65_000L)
+            if (loaded) break
+            lastFailure = web.lastError() ?: "加载超时"
+            log("页面加载失败：$lastFailure")
+            if (attempt < 3) delay(5000)
+        }
+        if (!loaded) {
+            throw PublishException("[${plugin.name}] 加载发布页失败：$lastFailure")
+        }
+        log("开始执行插件步骤（共 ${plugin.publish.steps.size} 步）")
+        val runner = PluginRecipeRunner(
+            web = web,
+            plugin = plugin,
+            draft = draft,
+            videoUri = videoUri,
+            appContext = appContext,
+            log = { log(it) },
+            stage = { name, message -> stage(name, message) },
+        )
+        return when (val result = runner.run()) {
+            is PluginRecipeRunner.Result.Success -> {
+                log("插件步骤执行完成，核验通过")
+                mark(TaskStatus.SUCCESS, "已发布", result.message)
+                PublishOutcome.SUCCESS
+            }
+            is PluginRecipeRunner.Result.ManualRequired -> {
+                log("插件步骤执行完成，需要人工确认")
+                mark(TaskStatus.MANUAL_REQUIRED, "需人工处理", result.message)
+                PublishOutcome.MANUAL_REQUIRED
+            }
+        }
     }
 
     private suspend fun execute(

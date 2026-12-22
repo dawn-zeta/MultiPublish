@@ -625,6 +625,375 @@
     return true;
   };
 
+  // ---------------- JSON 配置插件通用能力 ----------------
+  mp.queryAll = function (root, selector) {
+    var out = [];
+    var walk = function (r) {
+      if (!r || !r.querySelectorAll) return;
+      try {
+        var matched = r.querySelectorAll(selector);
+        for (var i = 0; i < matched.length; i++) out.push(matched[i]);
+      } catch (err) {}
+      var list;
+      try { list = r.querySelectorAll('*'); } catch (err2) { return; }
+      for (var j = 0; j < list.length; j++) {
+        var el = list[j];
+        if (el.shadowRoot) walk(el.shadowRoot);
+      }
+    };
+    walk(root || document);
+    return out;
+  };
+
+  mp.recipeEnabled = function (e) {
+    if (!e) return false;
+    if (e.disabled) return false;
+    if (e.getAttribute && e.getAttribute('aria-disabled') === 'true') return false;
+    try { if (getComputedStyle(e).pointerEvents === 'none') return false; } catch (err) {}
+    return true;
+  };
+
+  mp.loginProbe = function (cfg) {
+    cfg = cfg || {};
+    try {
+      var bodyText = '';
+      try { bodyText = document.body ? (document.body.innerText || '') : ''; } catch (err) {}
+      var slice = bodyText.slice(0, 12000);
+      var anyVisible = function (selectors) {
+        if (!selectors || !selectors.length) return false;
+        for (var i = 0; i < selectors.length; i++) {
+          var nodes = mp.queryAll(document, selectors[i]);
+          for (var j = 0; j < nodes.length; j++) {
+            if (mp.visible(nodes[j])) return true;
+          }
+        }
+        return false;
+      };
+      var loginEl = anyVisible(cfg.loginSelectors || []);
+      var loggedInEl = anyVisible(cfg.loggedInSelectors || []);
+      var patterns = cfg.loginTextPatterns || [];
+      var loginText = false;
+      for (var p = 0; p < patterns.length; p++) {
+        var pattern = String(patterns[p] || '');
+        if (!pattern) continue;
+        try {
+          if (new RegExp(pattern, 'i').test(slice)) { loginText = true; break; }
+        } catch (err) {
+          if (slice.indexOf(pattern) >= 0) { loginText = true; break; }
+        }
+      }
+      var name = '';
+      var nameSelectors = cfg.nameSelectors || [];
+      for (var s = 0; s < nameSelectors.length && !name; s++) {
+        var nodes = mp.queryAll(document, nameSelectors[s]);
+        for (var k = 0; k < nodes.length; k++) {
+          if (!mp.visible(nodes[k])) continue;
+          var value = String(nodes[k].textContent || '').trim();
+          if (value.length >= 2 && value.length < 40) { name = value; break; }
+        }
+      }
+      return {
+        loginEl: loginEl,
+        loggedInEl: loggedInEl,
+        loginText: loginText,
+        name: name,
+        text: slice,
+        url: location.href,
+        host: location.hostname,
+        path: location.pathname,
+        title: document.title
+      };
+    } catch (err) {
+      return { loginEl: false, loggedInEl: false, loginText: false, name: '', text: '', url: '', host: '', path: '', title: '' };
+    }
+  };
+
+  mp.recipeFindState = function (cfg) {
+    cfg = cfg || {};
+    if (cfg.selector) {
+      var matched = mp.queryAll(document, cfg.selector);
+      for (var i = 0; i < matched.length; i++) {
+        if (mp.visible(matched[i])) return { found: true, by: 'selector' };
+      }
+    }
+    if (cfg.text) {
+      var target = mp.norm(cfg.text);
+      if (target) {
+        var nodes = mp.all();
+        for (var j = 0; j < nodes.length; j++) {
+          var e = nodes[j];
+          if (e === document.body || e === document.documentElement || !mp.visible(e)) continue;
+          var value = mp.norm(e.innerText || e.textContent || '');
+          if (cfg.exact ? value === target : value.indexOf(target) >= 0) return { found: true, by: 'text' };
+        }
+      }
+    }
+    return { found: false };
+  };
+
+  mp.recipeFill = function (cfg) {
+    cfg = cfg || {};
+    var isField = function (e) {
+      if (!e || !e.tagName) return false;
+      if (e.tagName === 'INPUT' || e.tagName === 'TEXTAREA') return true;
+      return !!(e.isContentEditable || (e.getAttribute && e.getAttribute('contenteditable') !== null));
+    };
+    var matchTarget = function (e, target) {
+      if (!target) return true;
+      if (target === 'input') return e.tagName === 'INPUT';
+      if (target === 'textarea') return e.tagName === 'TEXTAREA';
+      if (target === 'contenteditable') {
+        return !!(e.isContentEditable || (e.getAttribute && (e.getAttribute('contenteditable') === 'true' || e.getAttribute('contenteditable') === '')));
+      }
+      return true;
+    };
+    var visibleField = function (e) {
+      if (!isField(e) || !mp.visible(e) || !matchTarget(e, cfg.target || '')) return false;
+      if (e.tagName === 'INPUT' && /file|hidden|checkbox|radio|submit|button/i.test(String(e.type || ''))) return false;
+      return true;
+    };
+    var el = null;
+    if (cfg.selector) {
+      var bySelector = mp.queryAll(document, cfg.selector);
+      for (var i = 0; i < bySelector.length; i++) {
+        if (visibleField(bySelector[i])) { el = bySelector[i]; break; }
+      }
+    } else if (cfg.placeholder) {
+      var re = null;
+      try { re = new RegExp(cfg.placeholder, 'i'); } catch (err) { re = null; }
+      var fields = mp.all();
+      for (var j = 0; j < fields.length; j++) {
+        if (!visibleField(fields[j])) continue;
+        var hint = mp.hint(fields[j]);
+        if (re ? re.test(hint) : hint.indexOf(cfg.placeholder) >= 0) { el = fields[j]; break; }
+      }
+    } else if (cfg.label) {
+      var label = mp.norm(cfg.label);
+      var candidates = mp.all().filter(function (e) {
+        return e.tagName !== 'BODY' && e.tagName !== 'HTML' && mp.visible(e) &&
+          mp.norm(e.innerText || e.textContent || '').indexOf(label) >= 0;
+      });
+      candidates.sort(function (a, b) { return mp.area(a) - mp.area(b); });
+      var anchor = candidates.length ? candidates[0] : null;
+      if (anchor) {
+        var scope = anchor;
+        for (var depth = 0; depth < 5 && scope && !el; depth++, scope = scope.parentElement) {
+          var inner = mp.all(scope);
+          for (var k = 0; k < inner.length; k++) {
+            if (visibleField(inner[k])) { el = inner[k]; break; }
+          }
+        }
+        if (!el) {
+          var prev = anchor.previousElementSibling;
+          while (prev && !el) {
+            var prevNodes = mp.all(prev);
+            for (var q = 0; q < prevNodes.length; q++) {
+              if (visibleField(prevNodes[q])) { el = prevNodes[q]; break; }
+            }
+            prev = prev.previousElementSibling;
+          }
+        }
+      }
+    }
+    if (!el) return { found: false };
+    var value = String(cfg.value === undefined || cfg.value === null ? '' : cfg.value);
+    mp.setNative(el, value);
+    try { el.blur(); } catch (err) {}
+    var isTextControl = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
+    var actual = isTextControl ? String(el.value || '') : String(el.innerText || el.textContent || '');
+    return { found: true, actual: actual, tag: el.tagName || '' };
+  };
+
+  mp.recipeClick = function (cfg) {
+    cfg = cfg || {};
+    var root = document;
+    if (cfg.within) {
+      var scopes = mp.queryAll(document, cfg.within);
+      var scope = null;
+      for (var s = 0; s < scopes.length; s++) {
+        if (mp.visible(scopes[s])) { scope = scopes[s]; break; }
+      }
+      if (!scope) return { clicked: false };
+      root = scope;
+    }
+    var labelOf = function (el) {
+      return String(el.innerText || el.textContent || '').trim().slice(0, 40);
+    };
+    var clickEl = function (el) {
+      try { if (el.scrollIntoView) el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (err) {}
+      try {
+        el.click();
+        return { clicked: true, label: labelOf(el) };
+      } catch (err) {
+        return { clicked: false, error: String(err && err.message || err) };
+      }
+    };
+    if (cfg.selector) {
+      var els = mp.queryAll(root, cfg.selector).filter(function (e) {
+        return mp.visible(e) && mp.recipeEnabled(e);
+      });
+      if (!els.length) return { clicked: false };
+      els.sort(function (a, b) { return mp.area(a) - mp.area(b); });
+      return clickEl(els[0]);
+    }
+    if (cfg.text) {
+      var target = mp.norm(cfg.text);
+      if (!target) return { clicked: false };
+      var textOf = function (e) { return mp.norm(e.innerText || e.textContent || ''); };
+      var nodes = mp.all(root).filter(function (e) {
+        if (e === document.body || e === document.documentElement) return false;
+        var tag = String(e.tagName || '').toUpperCase();
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'HTML' || tag === 'BODY') return false;
+        if (!mp.visible(e) || !mp.recipeEnabled(e)) return false;
+        if (e.children && e.children.length > 6 && textOf(e).length > target.length * 4) return false;
+        return true;
+      });
+      var exactList = nodes.filter(function (e) { return textOf(e) === target; });
+      var containsList = nodes.filter(function (e) { return textOf(e).indexOf(target) >= 0; });
+      var score = function (e) {
+        var tag = String(e.tagName || '').toLowerCase();
+        var role = String((e.getAttribute && e.getAttribute('role')) || '').toLowerCase();
+        var value = 0;
+        if (tag === 'button' || tag === 'a' || tag === 'label' || role === 'button') value -= 1000;
+        if (!e.children || e.children.length === 0) value -= 100;
+        value += mp.area(e);
+        return value;
+      };
+      var prefer = function (list) {
+        if (!list.length) return null;
+        var sorted = list.slice().sort(function (a, b) { return score(a) - score(b); });
+        return sorted[0];
+      };
+      var chosen = prefer(exactList) || (cfg.exact ? null : prefer(containsList));
+      if (!chosen) return { clicked: false };
+      return clickEl(chosen);
+    }
+    return { clicked: false };
+  };
+
+  mp.recipeCheck = function (cfg) {
+    cfg = cfg || {};
+    var clickEl = function (e) {
+      try { if (e.scrollIntoView) e.scrollIntoView({ block: 'center' }); } catch (err) {}
+      try { e.click(); return true; } catch (err) { return false; }
+    };
+    if (cfg.selector) {
+      var nodes = mp.queryAll(document, cfg.selector);
+      var el = null;
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        if (n.tagName === 'INPUT' || mp.visible(n)) { el = n; break; }
+      }
+      if (!el) return { checked: false };
+      if (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'checkbox') {
+        if (el.checked) return { checked: true };
+        return { checked: clickEl(el) };
+      }
+      return { checked: clickEl(el) };
+    }
+    if (cfg.text) {
+      var target = mp.norm(cfg.text);
+      if (!target) return { checked: false };
+      var boxes = mp.all().filter(function (e) {
+        return e.tagName === 'INPUT' && String(e.type || '').toLowerCase() === 'checkbox';
+      });
+      for (var j = 0; j < boxes.length; j++) {
+        var box = boxes[j];
+        var label = box.closest ? box.closest('label') : null;
+        var wrap = label || box.parentElement;
+        var text = wrap ? mp.norm(wrap.innerText || wrap.textContent || '') : '';
+        if (text.indexOf(target) >= 0) {
+          if (box.checked) return { checked: true };
+          return { checked: clickEl(box) };
+        }
+      }
+      var cands = mp.all().filter(function (e) {
+        if (e.tagName === 'SCRIPT' || e.tagName === 'STYLE') return false;
+        return mp.visible(e) && mp.norm(e.innerText || e.textContent || '').indexOf(target) >= 0 &&
+          (!e.children || e.children.length <= 2);
+      });
+      cands.sort(function (a, b) { return mp.area(a) - mp.area(b); });
+      for (var k = 0; k < cands.length; k++) {
+        var targetNode = (cands[k].closest && cands[k].closest('label')) || cands[k];
+        if (clickEl(targetNode)) return { checked: true };
+      }
+    }
+    return { checked: false };
+  };
+
+  mp.recipeUploadClick = function (cfg) {
+    cfg = cfg || {};
+    var isFileInput = function (e) {
+      return !!(e && e.tagName === 'INPUT' && String(e.type || (e.getAttribute && e.getAttribute('type')) || '').toLowerCase() === 'file');
+    };
+    var pool = mp.all().filter(isFileInput);
+    if (cfg.selector) {
+      var matched = [];
+      try { matched = mp.queryAll(document, cfg.selector); } catch (err) { matched = []; }
+      var hit = pool.filter(function (input) {
+        return matched.some(function (node) {
+          return node === input ||
+            (node.contains && node.contains(input)) ||
+            (node.parentElement && node.parentElement.contains(input) && String(input.type || '').toLowerCase() === 'file');
+        });
+      });
+      if (hit.length) pool = hit;
+      else if (matched.some(isFileInput)) pool = matched.filter(isFileInput);
+    }
+    if (cfg.nearText) {
+      var target = mp.norm(cfg.nearText);
+      var anchors = mp.all().filter(function (e) {
+        return e.tagName !== 'BODY' && e.tagName !== 'HTML' && mp.visible(e) &&
+          mp.norm(e.innerText || e.textContent || '').indexOf(target) >= 0;
+      });
+      anchors.sort(function (a, b) { return mp.area(a) - mp.area(b); });
+      var near = [];
+      var top = anchors.slice(0, 6);
+      for (var a = 0; a < top.length && !near.length; a++) {
+        var scope = top[a];
+        for (var depth = 0; depth < 5 && scope && !near.length; depth++, scope = scope.parentElement) {
+          near = mp.all(scope).filter(isFileInput);
+        }
+      }
+      if (!near.length) return { clicked: false };
+      pool = near;
+    }
+    if (cfg.accept === 'image') {
+      var imagePool = pool.filter(function (e) {
+        var accept = String(e.getAttribute('accept') || '');
+        return /image/i.test(accept) || /jpg|jpeg|png|webp/i.test(accept);
+      });
+      if (imagePool.length) pool = imagePool;
+    } else if (cfg.accept === 'video') {
+      var videoPool = pool.filter(function (e) {
+        var accept = String(e.getAttribute('accept') || '');
+        return /video/i.test(accept) || !/image/i.test(accept);
+      });
+      if (videoPool.length) pool = videoPool;
+    }
+    if (!pool.length) return { clicked: false };
+    var targetEl = pool[0];
+    try { if (targetEl.scrollIntoView) targetEl.scrollIntoView({ block: 'center' }); } catch (err) {}
+    try {
+      targetEl.click();
+      return { clicked: true, accept: String(targetEl.getAttribute('accept') || '') };
+    } catch (err) {
+      return { clicked: false, error: String(err && err.message || err) };
+    }
+  };
+
+  mp.recipeHasText = function (text) {
+    var body = '';
+    try { body = document.body ? (document.body.innerText || '') : ''; } catch (err) {}
+    return { found: body.indexOf(String(text === undefined || text === null ? '' : text)) >= 0 };
+  };
+
+  mp.recipeReadBody = function () {
+    var body = '';
+    try { body = document.body ? (document.body.innerText || '') : ''; } catch (err) {}
+    return { text: body, url: location.href };
+  };
+
   window.__mp = mp;
   return true;
 })();

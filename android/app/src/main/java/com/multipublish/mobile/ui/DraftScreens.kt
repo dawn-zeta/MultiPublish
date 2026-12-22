@@ -49,12 +49,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.multipublish.mobile.data.Account
 import com.multipublish.mobile.data.AccountStatus
 import com.multipublish.mobile.data.AppRepository
 import com.multipublish.mobile.data.Draft
 import com.multipublish.mobile.data.TaskStatus
 import com.multipublish.mobile.platform.Platforms
+import com.multipublish.mobile.platform.PluginRegistry
 import com.multipublish.mobile.platform.formatScheduleTime
 import com.multipublish.mobile.platform.validateSchedule
 import com.multipublish.mobile.publish.AppFallback
@@ -236,6 +238,8 @@ fun DraftEditorScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val pluginState by PluginRegistry.state.collectAsStateWithLifecycle()
+    val platformDefs = pluginState.platforms.ifEmpty { Platforms.all }
 
     var title by rememberSaveable { mutableStateOf(initial?.title ?: "") }
     var description by rememberSaveable { mutableStateOf(initial?.description ?: "") }
@@ -334,8 +338,9 @@ fun DraftEditorScreen(
     val selectedAccounts = accounts.filter { it.id in selectedIds }
     val topics = parseTopics(topicsInput)
     val titleTrimmed = title.trim()
+    val platformById = remember(platformDefs) { platformDefs.associateBy { it.id } }
     val titleLimitNotes = selectedAccounts.mapNotNull { acc ->
-        val def = Platforms.get(acc.platformId) ?: return@mapNotNull null
+        val def = platformById[acc.platformId] ?: return@mapNotNull null
         val limit = def.titleLimit ?: return@mapNotNull null
         if (titleTrimmed.cpCount() > limit) "${def.name}将截断为「${titleTrimmed.cpTake(limit)}」" else null
     }.distinct()
@@ -343,13 +348,14 @@ fun DraftEditorScreen(
         selectedAccounts.mapNotNull { validateSchedule(it.platformId, scheduledAt) }.distinct()
     } else emptyList()
     val originalUnsupported = if (declareOriginal) {
-        selectedAccounts.mapNotNull { Platforms.get(it.platformId) }.filter { !it.supportsOriginal }.map { it.name }.distinct()
+        selectedAccounts.mapNotNull { platformById[it.platformId] }.filter { !it.supportsOriginal }.map { it.name }.distinct()
     } else emptyList()
     val notLoggedIn = selectedAccounts.filter { it.status != AccountStatus.LOGGED_IN }
-    val grouped = Platforms.all.mapNotNull { def ->
+    val grouped = platformDefs.mapNotNull { def ->
         val list = accounts.filter { it.platformId == def.id }
         if (list.isEmpty()) null else def to list
     }
+    val orphanAccounts = accounts.filter { platformById[it.platformId] == null }
 
     fun buildDraft(): Draft = Draft(
         id = draftId,
@@ -375,6 +381,8 @@ fun DraftEditorScreen(
         if (MediaUtils.resolveWebUri(context, videoUri) == null) return "视频文件已失效，请重新选择视频"
         if (titleTrimmed.isEmpty()) return "请填写作品标题"
         if (selectedAccounts.isEmpty()) return "请至少勾选一个发布账号"
+        val orphan = selectedAccounts.firstOrNull { platformById[it.platformId] == null }
+        if (orphan != null) return "「${orphan.name}」的平台插件未加载，请重新导入插件或取消勾选该账号"
         if (scheduledAt > 0L) {
             val err = selectedAccounts.mapNotNull { validateSchedule(it.platformId, scheduledAt) }.firstOrNull()
             if (err != null) return err
@@ -601,35 +609,35 @@ fun DraftEditorScreen(
                                 modifier = Modifier.padding(top = 10.dp, bottom = 2.dp),
                             )
                             list.forEach { account ->
-                                val checked = account.id in selectedIds
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            selectedIds = if (checked) selectedIds - account.id else selectedIds + account.id
-                                        }
-                                        .padding(vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Checkbox(
-                                        checked = checked,
-                                        onCheckedChange = { value ->
-                                            selectedIds = if (value) selectedIds + account.id else selectedIds - account.id
-                                        },
-                                    )
-                                    Text(
-                                        account.name,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    StatusBadge(
-                                        text = account.status.label,
-                                        color = account.status.badgeColor(),
-                                        background = account.status.badgeBackground(),
-                                    )
-                                }
+                                AccountPickRow(
+                                    account = account,
+                                    checked = account.id in selectedIds,
+                                    onCheckedChange = { value ->
+                                        selectedIds = if (value) selectedIds + account.id else selectedIds - account.id
+                                    },
+                                )
+                            }
+                        }
+                        if (orphanAccounts.isNotEmpty()) {
+                            Text(
+                                "插件未加载的账号",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = WarnAmber,
+                                modifier = Modifier.padding(top = 10.dp, bottom = 2.dp),
+                            )
+                            Text(
+                                "以下账号所在平台的插件已移除，重新导入插件前无法发布；可取消勾选将其移出本草稿。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = WarnAmber,
+                            )
+                            orphanAccounts.forEach { account ->
+                                AccountPickRow(
+                                    account = account,
+                                    checked = account.id in selectedIds,
+                                    onCheckedChange = { value ->
+                                        selectedIds = if (value) selectedIds + account.id else selectedIds - account.id
+                                    },
+                                )
                             }
                         }
                         if (notLoggedIn.isNotEmpty() && selectedAccounts.isNotEmpty()) {
@@ -665,6 +673,7 @@ fun DraftEditorScreen(
                             checked = scheduledAt > 0L,
                             onCheckedChange = { enabled ->
                                 scheduledAt = if (enabled) defaultScheduledAt() else 0L
+                                errorText = ""
                             },
                         )
                     }
@@ -904,6 +913,38 @@ fun DraftEditorScreen(
             dismissButton = {
                 TextButton(onClick = { showAppConfirm = false }) { Text("取消") }
             },
+        )
+    }
+}
+
+@Composable
+private fun AccountPickRow(
+    account: Account,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
+        Text(
+            account.name,
+            style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        StatusBadge(
+            text = account.status.label,
+            color = account.status.badgeColor(),
+            background = account.status.badgeBackground(),
         )
     }
 }

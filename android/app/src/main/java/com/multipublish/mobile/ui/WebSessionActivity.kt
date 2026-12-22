@@ -166,7 +166,10 @@ private fun SessionScreen(accountId: String, customUrl: String?, customTitle: St
         if (account == null || def == null) {
             MpTopBar(title = pageTitle, onBack = { pageContext.findActivity()?.finish() })
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("账号不存在或已删除", color = TextSecondary)
+                Text(
+                    if (account == null) "账号不存在或已删除" else "平台插件已移除，无法打开登录页",
+                    color = TextSecondary,
+                )
             }
         } else {
             MpTopBar(

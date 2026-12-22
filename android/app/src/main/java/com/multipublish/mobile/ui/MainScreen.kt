@@ -170,6 +170,10 @@ fun MainScreen() {
         val act = activity ?: return
         val holder = hiddenHolder.value ?: return
         if (account.id in checkingIds) return
+        if (Platforms.get(account.platformId) == null) {
+            context.toast("平台插件已移除，请重新导入插件或删除该账号")
+            return
+        }
         checkingIds = checkingIds + account.id
         checkScope.launch {
             try {
@@ -186,16 +190,23 @@ fun MainScreen() {
             context.toast("还没有账号，请先添加账号")
             return
         }
-        list.filter { it.id !in checkingIds }.forEach { checkAccount(it) }
+        val idle = list.filter { it.id !in checkingIds }
+        val missing = idle.count { Platforms.get(it.platformId) == null }
+        if (missing > 0) context.toast("有 $missing 个账号的平台插件已移除，已跳过检测")
+        idle.filter { Platforms.get(it.platformId) != null }.forEach { checkAccount(it) }
     }
 
     fun openLogin(account: Account) {
         val def = Platforms.get(account.platformId)
+        if (def == null) {
+            context.toast("平台插件已移除，请重新导入插件或删除该账号")
+            return
+        }
         context.startActivity(
             WebSessionActivity.intent(
                 context = context,
                 accountId = account.id,
-                url = def?.homeUrl,
+                url = def.homeUrl,
                 title = "登录 " + Platforms.name(account.platformId),
             ),
         )
@@ -208,12 +219,16 @@ fun MainScreen() {
             return
         }
         val def = Platforms.get(task.platformId)
+        if (def == null) {
+            context.toast("平台插件已移除，请重新导入插件后再打开网页处理")
+            return
+        }
         context.startActivity(
             WebSessionActivity.intent(
                 context = context,
                 accountId = account.id,
-                url = def?.publishUrl,
-                title = (def?.name ?: "平台") + " · 网页处理",
+                url = def.publishUrl,
+                title = def.name + " · 网页处理",
             ),
         )
     }

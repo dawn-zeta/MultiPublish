@@ -72,7 +72,7 @@ object AppFallback {
         }
         if (tryStart(context, chooser)) {
             val name = Platforms.name(platformId)
-            val prefix = if (installed.isEmpty()) "未检测到 $name 官方 App，" else ""
+            val prefix = if (target != null && installed.isEmpty()) "未检测到 $name 官方 App，" else ""
             return LaunchResult(true, "${prefix}已打开系统分享面板，文案已复制到剪贴板")
         }
         return LaunchResult(false, "无法调用手机 App，请确认已安装对应平台 App 或系统分享面板可用")

@@ -259,6 +259,9 @@ class ManagedWebView(
         return outer.optBoolean("ok") && outer.optBoolean("v")
     }
 
+    /** 直接执行一段脚本并返回 WebView 回调的原始 JSON 字符串，供插件 evaluate 步骤使用 */
+    suspend fun evalRawScript(script: String): String? = evalRaw(script)
+
     data class ChooserOutcome(
         val delivered: Boolean,
         val click: JSONObject,

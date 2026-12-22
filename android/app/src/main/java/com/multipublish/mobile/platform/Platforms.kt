@@ -27,6 +27,8 @@ data class PlatformDef(
     val supportsOriginal: Boolean = false,
     /** 自动发布仅抖音、头条会自动上传自定义封面，其余平台由视频自动生成封面 */
     val supportsCover: Boolean = false,
+    /** 是否为 JSON 配置扩展插件（非内置适配器） */
+    val custom: Boolean = false,
 )
 
 /** 官方 App 兜底目标：App 名称、包名候选与提示备注 */
@@ -52,7 +54,7 @@ data class LoginResult(
     val name: String,
 )
 
-/** 内置平台插件注册表：平台定义、能力、登录判定与 App 兜底均由插件自带 */
+/** 内置平台插件与 JSON 配置插件的统一注册表 */
 object Platforms {
     val plugins: List<PlatformPlugin> = listOf(
         DouyinPlugin,
@@ -64,15 +66,46 @@ object Platforms {
         QqmediaPlugin,
     )
 
-    val all: List<PlatformDef> = plugins.map { it.def }
+    private val builtinDefs: List<PlatformDef> = plugins.map { it.def }
 
     private val byId: Map<String, PlatformPlugin> = plugins.associateBy { it.def.id }
 
+    private data class CustomState(
+        val configs: List<PlatformPluginConfig> = emptyList(),
+        val configById: Map<String, PlatformPluginConfig> = emptyMap(),
+        val defs: List<PlatformDef> = emptyList(),
+        val defById: Map<String, PlatformDef> = emptyMap(),
+    )
+
+    @Volatile
+    private var custom: CustomState = CustomState()
+
+    val all: List<PlatformDef> get() = builtinDefs + custom.defs
+
+    val builtinIds: Set<String> get() = byId.keys
+
     fun plugin(id: String): PlatformPlugin? = byId[id]
 
-    fun get(id: String): PlatformDef? = byId[id]?.def
+    fun config(id: String): PlatformPluginConfig? = custom.configById[id]
 
-    fun name(id: String): String = byId[id]?.def?.name ?: id
+    fun isConfigPlugin(id: String): Boolean = custom.configById.containsKey(id)
+
+    fun customPlugins(): List<PlatformPluginConfig> = custom.configs
+
+    fun setConfigPlugins(configs: List<PlatformPluginConfig>) {
+        val valid = configs.filter { it.id !in byId.keys }.distinctBy { it.id }
+        val defs = valid.map { it.toPlatformDef() }
+        custom = CustomState(
+            configs = valid,
+            configById = valid.associateBy { it.id },
+            defs = defs,
+            defById = defs.associateBy { it.id },
+        )
+    }
+
+    fun get(id: String): PlatformDef? = byId[id]?.def ?: custom.defById[id]
+
+    fun name(id: String): String = get(id)?.name ?: id
 
     fun appTarget(id: String): AppTarget? = byId[id]?.appTarget
 
@@ -93,7 +126,15 @@ fun validateSchedule(
     now: Long = System.currentTimeMillis(),
 ): String? {
     if (scheduledAt <= 0L) return null
-    val plugin = Platforms.plugin(platformId) ?: return "未知平台，无法定时发布"
+    val plugin = Platforms.plugin(platformId)
+    if (plugin == null) {
+        val config = Platforms.config(platformId)
+        return if (config != null) {
+            "${config.name}暂不支持定时发布，请取消定时或取消勾选该账号"
+        } else {
+            "未知平台，无法定时发布"
+        }
+    }
     return plugin.validateSchedule(scheduledAt, now)
 }
 
