@@ -20,9 +20,7 @@ object PluginConfig {
         if (rawId !is String || !ID_PATTERN.matches(rawId)) {
             return PluginParseResult.Error("id 必须是小写字母开头的 2~40 位小写字母、数字、- 或 _")
         }
-        if (rawId in reservedIds) {
-            return PluginParseResult.Error("id「$rawId」已被内置平台占用，请换一个 id")
-        }
+        val isBuiltin = rawId in reservedIds
 
         val rawName = json.opt("name")
         if (rawName !is String || rawName.trim().isEmpty() || rawName.length > 30) {
@@ -75,10 +73,21 @@ object PluginConfig {
             PluginLoginConfig()
         }
 
-        val publishJson = json.opt("publish") as? JSONObject
-            ?: return PluginParseResult.Error("缺少 publish 配置对象")
-        val stepsArray = publishJson.opt("steps") as? JSONArray
-        if (stepsArray == null || stepsArray.length() == 0) {
+        val publishJson: JSONObject = when {
+            json.has("publish") -> json.opt("publish") as? JSONObject
+                ?: return PluginParseResult.Error("缺少 publish 配置对象")
+            isBuiltin -> JSONObject()
+            else -> return PluginParseResult.Error("缺少 publish 配置对象")
+        }
+        val stepsArray: JSONArray? = when {
+            publishJson.has("steps") -> publishJson.opt("steps") as? JSONArray
+                ?: return PluginParseResult.Error(
+                    if (isBuiltin) "publish.steps 必须是数组" else "publish.steps 必须是非空数组",
+                )
+            isBuiltin -> JSONArray()
+            else -> null
+        }
+        if (stepsArray == null || (stepsArray.length() == 0 && !isBuiltin)) {
             return PluginParseResult.Error("publish.steps 必须是非空数组")
         }
         val steps = ArrayList<PluginStep>()
@@ -123,6 +132,15 @@ object PluginConfig {
             ),
         )
     }
+
+    /** 登录配置是否写了任一字段（内置平台覆盖仅在写了 login 字段时才接管登录判定） */
+    fun hasCustomLogin(login: PluginLoginConfig): Boolean =
+        login.hosts.isNotEmpty() ||
+            !login.loggedOutPathPattern.isNullOrEmpty() ||
+            login.loginSelectors.isNotEmpty() ||
+            login.loggedInSelectors.isNotEmpty() ||
+            login.loginTextPatterns.isNotEmpty() ||
+            login.nameSelectors.isNotEmpty()
 
     /** 把模板中的 {{title}}、{{description}}、{{topics}} 替换为草稿内容 */
     fun renderTemplate(template: String, draft: Draft): String {

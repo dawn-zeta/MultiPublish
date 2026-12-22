@@ -24,7 +24,7 @@ object WebTools {
     )
 
     suspend fun probeLogin(mw: ManagedWebView, account: Account? = null): LoginSnapshot {
-        val config = account?.let { Platforms.config(it.platformId) }
+        val config = account?.let { Platforms.loginConfig(it.platformId) }
         if (config != null) return probeConfigLogin(mw, config)
         val info = mw.call("function(){ return __mp.pageInfo(); }")
         val url = info.optString("url").ifBlank { mw.currentUrl() }

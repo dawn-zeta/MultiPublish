@@ -73,37 +73,106 @@ object Platforms {
     private data class CustomState(
         val configs: List<PlatformPluginConfig> = emptyList(),
         val configById: Map<String, PlatformPluginConfig> = emptyMap(),
+        val overrides: Map<String, PlatformPluginConfig> = emptyMap(),
         val defs: List<PlatformDef> = emptyList(),
         val defById: Map<String, PlatformDef> = emptyMap(),
+        val effectivePlugins: Map<String, PlatformPlugin> = emptyMap(),
+        val recipeById: Map<String, PlatformPluginConfig> = emptyMap(),
+        val loginConfigById: Map<String, PlatformPluginConfig> = emptyMap(),
     )
 
     @Volatile
     private var custom: CustomState = CustomState()
 
-    val all: List<PlatformDef> get() = builtinDefs + custom.defs
+    val builtinIdsOrdered: List<String> get() = plugins.map { it.def.id }
+
+    val all: List<PlatformDef>
+        get() = plugins.map { (custom.effectivePlugins[it.def.id] ?: it).def } + custom.defs
 
     val builtinIds: Set<String> get() = byId.keys
 
-    fun plugin(id: String): PlatformPlugin? = byId[id]
+    /** 内置平台原始插件（未被覆盖配置包裹），用于生成默认配置 */
+    fun rawPlugin(id: String): PlatformPlugin? = byId[id]
 
-    fun config(id: String): PlatformPluginConfig? = custom.configById[id]
+    fun plugin(id: String): PlatformPlugin? = custom.effectivePlugins[id] ?: byId[id]
+
+    /** JSON 配方引擎接管发布用的配置（自定义插件，或内置平台覆盖且写了 steps） */
+    fun config(id: String): PlatformPluginConfig? = custom.recipeById[id]
+
+    /** 通用登录判定用的配置（自定义插件，或内置平台覆盖且写了 login 字段） */
+    fun loginConfig(id: String): PlatformPluginConfig? = custom.loginConfigById[id]
+
+    fun overrideConfig(id: String): PlatformPluginConfig? = custom.overrides[id]
 
     fun isConfigPlugin(id: String): Boolean = custom.configById.containsKey(id)
 
     fun customPlugins(): List<PlatformPluginConfig> = custom.configs
 
+    private fun effectivePlugin(base: PlatformPlugin): PlatformPlugin =
+        custom.effectivePlugins[base.def.id] ?: base
+
     fun setConfigPlugins(configs: List<PlatformPluginConfig>) {
-        val valid = configs.filter { it.id !in byId.keys }.distinctBy { it.id }
-        val defs = valid.map { it.toPlatformDef() }
+        val valid = configs.distinctBy { it.id }
+        val overrides = valid.filter { it.id in byId.keys }.associateBy { it.id }
+        val customConfigs = valid.filter { it.id !in byId.keys }
+        val customDefs = customConfigs.map { it.toPlatformDef() }
+        val effective = HashMap<String, PlatformPlugin>()
+        for ((id, base) in byId) {
+            val override = overrides[id] ?: continue
+            effective[id] = wrapBuiltin(base, override)
+        }
+        val recipe = HashMap<String, PlatformPluginConfig>()
+        val login = HashMap<String, PlatformPluginConfig>()
+        for (config in valid) {
+            if (config.id !in byId.keys) {
+                recipe[config.id] = config
+                login[config.id] = config
+            } else {
+                if (config.publish.steps.isNotEmpty()) recipe[config.id] = config
+                if (PluginConfig.hasCustomLogin(config.login)) login[config.id] = config
+            }
+        }
         custom = CustomState(
-            configs = valid,
-            configById = valid.associateBy { it.id },
-            defs = defs,
-            defById = defs.associateBy { it.id },
+            configs = customConfigs,
+            configById = customConfigs.associateBy { it.id },
+            overrides = overrides,
+            defs = customDefs,
+            defById = customDefs.associateBy { it.id },
+            effectivePlugins = effective,
+            recipeById = recipe,
+            loginConfigById = login,
         )
     }
 
-    fun get(id: String): PlatformDef? = byId[id]?.def ?: custom.defById[id]
+    /**
+     * 内置平台覆盖规则：元数据始终覆盖；publish.steps 非空时改用 JSON 配方接管发布；
+     * steps 为空时沿用内置发布引擎，验真地址/标题截断长度仅在与内置默认值不同时覆盖
+     * （导出 JSON 即当前生效配置）。
+     */
+    private fun wrapBuiltin(base: PlatformPlugin, override: PlatformPluginConfig): PlatformPlugin {
+        val baseDef = base.def
+        val verify = override.publish.verify
+        val defaultVerifyUrl = base.verifyUrlFor(baseDef.homeUrl)
+        val overrideVerifyUrl = verify.url.orEmpty()
+        val verifyUrlChanged = overrideVerifyUrl != defaultVerifyUrl
+        val trimChanged = verify.titleTrimLength != baseDef.verifyTitleTrim
+        val effectiveDef = baseDef.copy(
+            name = override.name,
+            colorHex = override.color,
+            homeUrl = override.homeUrl,
+            publishUrl = override.publishUrl,
+            verifyUrl = if (verifyUrlChanged) overrideVerifyUrl else baseDef.verifyUrl,
+            verifyTitleTrim = if (trimChanged) verify.titleTrimLength else baseDef.verifyTitleTrim,
+            supportsOriginal = override.declareOriginal,
+        )
+        return object : PlatformPlugin by base {
+            override val def: PlatformDef get() = effectiveDef
+            override fun verifyUrlFor(currentUrl: String): String =
+                if (verifyUrlChanged) overrideVerifyUrl else base.verifyUrlFor(currentUrl)
+        }
+    }
+
+    fun get(id: String): PlatformDef? = plugin(id)?.def ?: custom.defById[id]
 
     fun name(id: String): String = get(id)?.name ?: id
 
@@ -126,14 +195,13 @@ fun validateSchedule(
     now: Long = System.currentTimeMillis(),
 ): String? {
     if (scheduledAt <= 0L) return null
+    val recipe = Platforms.config(platformId)
+    if (recipe != null) {
+        return "${recipe.name}插件配置暂不支持定时发布，请取消定时或取消勾选该账号"
+    }
     val plugin = Platforms.plugin(platformId)
     if (plugin == null) {
-        val config = Platforms.config(platformId)
-        return if (config != null) {
-            "${config.name}暂不支持定时发布，请取消定时或取消勾选该账号"
-        } else {
-            "未知平台，无法定时发布"
-        }
+        return "未知平台，无法定时发布"
     }
     return plugin.validateSchedule(scheduledAt, now)
 }

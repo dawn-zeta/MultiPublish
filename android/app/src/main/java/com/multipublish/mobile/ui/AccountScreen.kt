@@ -70,11 +70,47 @@ fun AccountScreen(
     var importMessageOk by remember { mutableStateOf(true) }
     var pluginBusy by remember { mutableStateOf(false) }
     var removePluginFile by remember { mutableStateOf<String?>(null) }
+    var exportEntry by remember { mutableStateOf<PluginRegistry.LoadedPlugin?>(null) }
+    var exportBuiltinId by remember { mutableStateOf<String?>(null) }
+    var editFile by remember { mutableStateOf<String?>(null) }
+    var editBuiltinId by remember { mutableStateOf<String?>(null) }
+    var editText by remember { mutableStateOf("") }
+    var resetBuiltinId by remember { mutableStateOf<String?>(null) }
 
     fun applyImportResult(result: PluginRegistry.ImportResult) {
         importMessage = result.message
         importMessageOk = result.ok
         context.toast(result.message)
+    }
+
+    fun startEdit(file: String) {
+        scope.launch {
+            val text = withContext(Dispatchers.IO) { PluginRegistry.readPluginText(file) }
+            if (text == null) {
+                applyImportResult(PluginRegistry.ImportResult(false, "读取插件文件失败：$file"))
+                return@launch
+            }
+            editBuiltinId = null
+            editFile = file
+            editText = text
+            pasteOpen = false
+            importMessage = ""
+        }
+    }
+
+    fun startEditBuiltin(id: String) {
+        scope.launch {
+            val text = withContext(Dispatchers.IO) { PluginRegistry.readBuiltinText(id) }
+            if (text == null) {
+                applyImportResult(PluginRegistry.ImportResult(false, "读取内置平台配置失败：$id"))
+                return@launch
+            }
+            editFile = null
+            editBuiltinId = id
+            editText = text
+            pasteOpen = false
+            importMessage = ""
+        }
     }
 
     val pluginFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -89,6 +125,44 @@ fun AccountScreen(
                     pasteOpen = false
                 }
             }
+        }
+    }
+
+    val pluginExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val entry = exportEntry
+        val builtinId = exportBuiltinId
+        exportEntry = null
+        exportBuiltinId = null
+        if (uri == null || (entry == null && builtinId == null)) return@rememberLauncherForActivityResult
+        pluginBusy = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val text = if (entry != null) {
+                    PluginRegistry.readPluginText(entry.file)
+                } else {
+                    PluginRegistry.readBuiltinText(builtinId!!)
+                } ?: return@withContext PluginRegistry.ImportResult(false, "导出失败：读取插件文件失败")
+                try {
+                    val output = try {
+                        context.contentResolver.openOutputStream(uri, "wt")
+                    } catch (_: Exception) {
+                        null
+                    } ?: context.contentResolver.openOutputStream(uri)
+                    val stream = output
+                        ?: return@withContext PluginRegistry.ImportResult(false, "导出失败：无法写入所选位置")
+                    stream.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                    if (entry != null) {
+                        PluginRegistry.ImportResult(true, "已导出插件「${entry.config.name}」：${entry.file}")
+                    } else {
+                        val name = pluginState.builtins.firstOrNull { it.id == builtinId }?.name ?: builtinId
+                        PluginRegistry.ImportResult(true, "已导出内置平台「$name」：$builtinId.json")
+                    }
+                } catch (e: Exception) {
+                    PluginRegistry.ImportResult(false, "导出失败：${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+            pluginBusy = false
+            applyImportResult(result)
         }
     }
 
@@ -170,7 +244,7 @@ fun AccountScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("插件扩展（JSON 配置）", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "导入与桌面端相同格式的 JSON 插件即可新增平台，保存后立即生效",
+                            "导入与桌面端相同格式的 JSON 插件即可新增平台；内置平台与自定义插件均支持编辑与导出，保存后立即生效",
                             style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.padding(top = 2.dp),
                         )
@@ -208,14 +282,91 @@ fun AccountScreen(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 9.dp),
                     ) { Text("从文件导入", fontSize = 13.sp, maxLines = 1) }
                     OutlinedButton(
-                        onClick = { pasteOpen = !pasteOpen },
+                        onClick = {
+                            val open = !pasteOpen
+                            pasteOpen = open
+                            if (open) {
+                                editFile = null
+                                editBuiltinId = null
+                                editText = ""
+                            }
+                        },
                         enabled = !pluginBusy,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 9.dp),
                     ) { Text(if (pasteOpen) "收起粘贴框" else "粘贴 JSON 导入", fontSize = 13.sp, maxLines = 1) }
                 }
-                if (pasteOpen) {
+                if (editFile != null || editBuiltinId != null) {
+                    val editingBuiltin = editBuiltinId != null
+                    Text(
+                        if (editingBuiltin) {
+                            val name = pluginState.builtins.firstOrNull { it.id == editBuiltinId }?.name ?: editBuiltinId
+                            "编辑内置平台配置：$name（$editBuiltinId）"
+                        } else {
+                            "编辑插件文件：$editFile"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = BrandBlue,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                    if (editingBuiltin) {
+                        Text(
+                            "保存后生成覆盖配置并立即生效：publish.steps 留空沿用内置发布引擎（仅应用改动的名称、颜色、地址与验真参数）；填写 steps 则改用 JSON 配方接管发布",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                    }
+                    OutlinedTextField(
+                        value = editText,
+                        onValueChange = { editText = it },
+                        label = { Text("插件 JSON") },
+                        minLines = 8,
+                        maxLines = 14,
+                        shape = RoundedCornerShape(12.dp),
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = {
+                            editFile = null
+                            editBuiltinId = null
+                            editText = ""
+                        }) { Text("取消编辑", fontSize = 13.sp) }
+                        Spacer(modifier = Modifier.weight(1f))
+                        Button(
+                            onClick = {
+                                val file = editFile
+                                val builtinId = editBuiltinId
+                                if (file == null && builtinId == null) return@Button
+                                if (editText.isBlank()) return@Button
+                                pluginBusy = true
+                                val text = editText
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        if (builtinId != null) {
+                                            PluginRegistry.saveBuiltinText(builtinId, text)
+                                        } else {
+                                            PluginRegistry.updatePlugin(file!!, text)
+                                        }
+                                    }
+                                    pluginBusy = false
+                                    applyImportResult(result)
+                                    if (result.ok) {
+                                        editFile = null
+                                        editBuiltinId = null
+                                        editText = ""
+                                    }
+                                }
+                            },
+                            enabled = editText.isNotBlank() && !pluginBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) { Text("保存修改", fontSize = 13.sp) }
+                    }
+                } else if (pasteOpen) {
                     OutlinedTextField(
                         value = pasteText,
                         onValueChange = { pasteText = it },
@@ -266,6 +417,70 @@ fun AccountScreen(
                 }
                 HorizontalLine(modifier = Modifier.padding(vertical = 10.dp))
                 Text(
+                    "内置平台（${pluginState.builtins.size}）· 可编辑与导出，保存后立即生效",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSecondary,
+                )
+                pluginState.builtins.forEach { builtin ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            PlatformDot(builtin.id, 9.dp)
+                            Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
+                                val version = builtin.version?.takeIf { it.isNotBlank() }?.let { " v$it" }.orEmpty()
+                                Text(
+                                    builtin.name + "（" + builtin.id + "）" + version,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val author = builtin.author?.takeIf { it.isNotBlank() }?.let { " · 作者 $it" }.orEmpty()
+                                Text(
+                                    if (builtin.overrideFile != null) {
+                                        "已覆盖默认配置：${builtin.overrideFile}$author"
+                                    } else {
+                                        "默认内置配置（未覆盖）"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(
+                                onClick = { startEditBuiltin(builtin.id) },
+                                enabled = !pluginBusy,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) { Text("编辑", fontSize = 12.sp, color = BrandBlue) }
+                            TextButton(
+                                onClick = {
+                                    exportEntry = null
+                                    exportBuiltinId = builtin.id
+                                    pluginExporter.launch("${builtin.id}.json")
+                                },
+                                enabled = !pluginBusy,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) { Text("导出", fontSize = 12.sp, color = BrandBlue) }
+                            if (builtin.overrideFile != null) {
+                                TextButton(
+                                    onClick = { resetBuiltinId = builtin.id },
+                                    enabled = !pluginBusy,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) { Text("恢复默认", fontSize = 12.sp, color = ErrorRed) }
+                            }
+                        }
+                    }
+                }
+                HorizontalLine(modifier = Modifier.padding(vertical = 10.dp))
+                Text(
                     "已加载的自定义插件（${pluginState.plugins.size}）",
                     style = MaterialTheme.typography.labelMedium,
                     color = TextSecondary,
@@ -278,31 +493,53 @@ fun AccountScreen(
                     )
                 } else {
                     pluginState.plugins.forEach { entry ->
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            PlatformDot(entry.config.id, 9.dp)
-                            Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
-                                val version = entry.config.version?.takeIf { it.isNotBlank() }?.let { " v$it" }.orEmpty()
-                                Text(
-                                    entry.config.name + "（" + entry.config.id + "）" + version,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val author = entry.config.author?.takeIf { it.isNotBlank() }?.let { " · 作者 $it" }.orEmpty()
-                                Text(
-                                    "文件：${entry.file}$author",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                PlatformDot(entry.config.id, 9.dp)
+                                Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
+                                    val version = entry.config.version?.takeIf { it.isNotBlank() }?.let { " v$it" }.orEmpty()
+                                    Text(
+                                        entry.config.name + "（" + entry.config.id + "）" + version,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val author = entry.config.author?.takeIf { it.isNotBlank() }?.let { " · 作者 $it" }.orEmpty()
+                                    Text(
+                                        "文件：${entry.file}$author",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
-                            TextButton(onClick = { removePluginFile = entry.file }) {
-                                Text("移除", fontSize = 12.sp, color = ErrorRed)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(
+                                    onClick = { startEdit(entry.file) },
+                                    enabled = !pluginBusy,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) { Text("编辑", fontSize = 12.sp, color = BrandBlue) }
+                                TextButton(
+                                    onClick = {
+                                        exportEntry = entry
+                                        exportBuiltinId = null
+                                        pluginExporter.launch(entry.file)
+                                    },
+                                    enabled = !pluginBusy,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) { Text("导出", fontSize = 12.sp, color = BrandBlue) }
+                                TextButton(
+                                    onClick = { removePluginFile = entry.file },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) { Text("移除", fontSize = 12.sp, color = ErrorRed) }
                             }
                         }
                     }
@@ -319,7 +556,7 @@ fun AccountScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(top = 4.dp),
-                            verticalAlignment = Alignment.Top,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
                                 "${error.file}（${error.error}）",
@@ -327,6 +564,11 @@ fun AccountScreen(
                                 color = ErrorRed,
                                 modifier = Modifier.weight(1f),
                             )
+                            TextButton(
+                                onClick = { startEdit(error.file) },
+                                enabled = !pluginBusy,
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            ) { Text("编辑", fontSize = 12.sp, color = BrandBlue) }
                             TextButton(
                                 onClick = { removePluginFile = error.file },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
@@ -380,7 +622,7 @@ fun AccountScreen(
                 TipLine("登录、扫码、短信验证码由你本人完成，本 App 不代输凭据、不保存密码。")
                 TipLine("「手机 App 发布」兜底使用各平台官方 App 中当前登录的账号，与 WebView 账号相互独立。")
                 TipLine("WebView 中无法登录或页面改版时，可随时在任务页改用官方 App 完成发布。")
-                TipLine("「插件扩展」支持导入与桌面端相同格式的 JSON 插件；自定义插件暂不支持定时发布。")
+                TipLine("「插件扩展」支持导入、导出、编辑与恢复默认；内置平台同样可编辑覆盖，JSON 配方插件暂不支持定时发布。")
             }
         }
     }
@@ -439,6 +681,39 @@ fun AccountScreen(
         )
     }
 
+    resetBuiltinId?.let { id ->
+        val entry = pluginState.builtins.firstOrNull { it.id == id }
+        val label = entry?.let { "${it.name}（${it.id}）" } ?: id
+        val file = entry?.overrideFile?.let { "「$it」" } ?: "文件"
+        AlertDialog(
+            onDismissRequest = { resetBuiltinId = null },
+            title = { Text("恢复内置平台默认配置？") },
+            text = {
+                Text("将删除内置平台「$label」的覆盖配置${file}并重新加载，恢复为软件内置的默认配置；已创建的账号和草稿不受影响。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        resetBuiltinId = null
+                        if (editBuiltinId == id) {
+                            editBuiltinId = null
+                            editText = ""
+                        }
+                        pluginBusy = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) { PluginRegistry.resetBuiltin(id) }
+                            pluginBusy = false
+                            applyImportResult(result)
+                        }
+                    },
+                ) { Text("恢复默认", color = ErrorRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { resetBuiltinId = null }) { Text("取消") }
+            },
+        )
+    }
+
     removePluginFile?.let { file ->
         AlertDialog(
             onDismissRequest = { removePluginFile = null },
@@ -450,6 +725,10 @@ fun AccountScreen(
                 TextButton(
                     onClick = {
                         removePluginFile = null
+                        if (editFile == file) {
+                            editFile = null
+                            editText = ""
+                        }
                         pluginBusy = true
                         scope.launch {
                             val result = withContext(Dispatchers.IO) { PluginRegistry.removePlugin(file) }

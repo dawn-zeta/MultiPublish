@@ -124,7 +124,7 @@ class PublishEngine(
         stage("准备发布", "正在准备${plugin.name}发布任务…")
         log("正在准备${plugin.name}发布任务…")
         if (draft.scheduledAt > 0L) {
-            throw PublishException("[${plugin.name}] 自定义插件暂不支持定时发布，请取消定时时间后重新发布")
+            throw PublishException("[${plugin.name}] 插件配置暂不支持定时发布，请取消定时时间后重新发布")
         }
         if ("video" !in plugin.contentTypes) {
             val msg = "${plugin.name}插件未声明支持视频发布"
