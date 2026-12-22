@@ -2,6 +2,15 @@ name: Build macOS
 
 on:
   workflow_dispatch:
+    inputs:
+      arch:
+        description: "构建架构（arm64 / x64 / both）"
+        type: choice
+        options:
+          - arm64
+          - x64
+          - both
+        default: arm64
 
 permissions:
   contents: write
@@ -28,9 +37,13 @@ jobs:
       - name: Package and verify macOS installers
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          TARGET_ARCH: ${{ inputs.arch }}
         run: |
           set -euo pipefail
-          for ARCH in arm64 x64; do
+          ARCH_LIST="arm64"
+          if [ "$TARGET_ARCH" = "x64" ]; then ARCH_LIST="x64"; fi
+          if [ "$TARGET_ARCH" = "both" ]; then ARCH_LIST="arm64 x64"; fi
+          for ARCH in $ARCH_LIST; do
             echo "== Building $ARCH =="
             rm -f node_modules/ffmpeg-static/ffmpeg
             npm_config_arch="$ARCH" node node_modules/ffmpeg-static/install.js
@@ -56,7 +69,7 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MultiPublish-macOS-packages
+          name: MultiPublish-macOS-${{ inputs.arch }}
           path: |
             release/*.dmg
             release/*.zip
