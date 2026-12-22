@@ -12,7 +12,7 @@ import { platformMap } from "../shared/platforms";
 import { backendTitleCandidates, publishUploadTimeout } from "./publish-verification";
 import { evaluatePluginLogin, runPluginRecipe } from "./plugin-engine";
 import type { PlatformPluginConfig } from "./plugin-config";
-import { getConfigPlugin, getBuiltinPlatformPlugin, getPlatformDefinition } from "./plugin-registry";
+import { getConfigPlugin, getCustomLoginConfig, getBuiltinPlatformPlugin, getPlatformDefinition } from "./plugin-registry";
 import { sleep } from "./platforms/utils.ts";
 import {
   extractWeixinPostListTitles,
@@ -3127,7 +3127,7 @@ export class BrowserManager {
         message:
           "[" +
           plugin.name +
-          "] 自定义插件暂不支持定时发布，请取消定时时间后重新发布",
+          "] 插件配置暂不支持定时发布，请取消定时时间后重新发布",
       };
     if (draft.type === "video") {
       const videoPath = draft.mediaPaths[0];
@@ -5853,8 +5853,8 @@ export class BrowserManager {
     // 记录账号当前所在的小红书店点，后续导航沿用该域名。
     if (account.platform === "xiaohongshu")
       this.xhsOrigins.set(account.id, xhsOriginFromUrl(url));
-    const configPlugin = getConfigPlugin(account.platform);
-    if (configPlugin) return evaluatePluginLogin(wc, configPlugin);
+    const loginConfig = getCustomLoginConfig(account.platform);
+    if (loginConfig) return evaluatePluginLogin(wc, loginConfig);
     const plugin = getBuiltinPlatformPlugin(account.platform);
     try {
       const base = (await wc.executeJavaScript(

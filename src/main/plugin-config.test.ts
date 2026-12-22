@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parsePluginConfig, renderTemplate } from "./plugin-config.ts";
+import {
+  hasCustomLoginConfig,
+  parsePluginConfig,
+  renderTemplate,
+} from "./plugin-config.ts";
 import type { PublishDraft } from "../shared/types";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -62,14 +66,56 @@ test("defaults contentTypes to video and apply timeouts defaults", () => {
   assert.deepEqual(result.plugin.publish.timeouts, {});
 });
 
-test("rejects builtin platform ids as custom plugin id", () => {
+test("accepts builtin platform ids as builtin override configs", () => {
   for (const id of ["douyin", "kuaishou", "xiaohongshu", "toutiao", "weixin", "bilibili", "qqmedia"]) {
     const raw = { ...basePlugin(), id };
     const result = parsePluginConfig(raw);
-    assert.equal(result.ok, false);
-    if (result.ok) continue;
-    assert.match(result.error, /已被内置平台占用/);
+    assert.equal(result.ok, true);
+    if (result.ok) assert.equal(result.plugin.id, id);
   }
+});
+
+test("builtin override may omit publish or leave steps empty, custom plugins may not", () => {
+  const metaOnly = {
+    id: "douyin",
+    name: "抖音自定义",
+    color: "#111827",
+    homeUrl: "https://creator.douyin.com/",
+    publishUrl: "https://creator.douyin.com/creator-micro/content/upload",
+    publish: { steps: [] },
+  };
+  const metaResult = parsePluginConfig(metaOnly);
+  assert.equal(metaResult.ok, true);
+  if (metaResult.ok) {
+    assert.equal(metaResult.plugin.publish.steps.length, 0);
+    assert.equal(metaResult.plugin.declareOriginal, undefined);
+  }
+  const noPublish: Record<string, unknown> = { ...metaOnly };
+  delete noPublish.publish;
+  assert.equal(parsePluginConfig(noPublish).ok, true);
+  const badSteps = { ...metaOnly, publish: { steps: "x" } };
+  const badStepsResult = parsePluginConfig(badSteps);
+  assert.equal(badStepsResult.ok, false);
+  if (!badStepsResult.ok) assert.match(badStepsResult.error, /publish\.steps 必须是数组/);
+
+  const customEmpty = { ...basePlugin(), id: "my-custom", publish: { steps: [] } };
+  const customResult = parsePluginConfig(customEmpty);
+  assert.equal(customResult.ok, false);
+  if (!customResult.ok) assert.match(customResult.error, /publish\.steps 必须是非空数组/);
+  const customNoPublish: Record<string, unknown> = { ...basePlugin(), id: "my-custom" };
+  delete customNoPublish.publish;
+  const customNo = parsePluginConfig(customNoPublish);
+  assert.equal(customNo.ok, false);
+  if (!customNo.ok) assert.match(customNo.error, /缺少 publish 配置对象/);
+});
+
+test("hasCustomLoginConfig detects configured login fields", () => {
+  assert.equal(hasCustomLoginConfig(undefined), false);
+  assert.equal(hasCustomLoginConfig({}), false);
+  assert.equal(hasCustomLoginConfig({ hosts: [] }), false);
+  assert.equal(hasCustomLoginConfig({ hosts: ["creator.example.com"] }), true);
+  assert.equal(hasCustomLoginConfig({ loggedOutPathPattern: "^/x" }), true);
+  assert.equal(hasCustomLoginConfig({ nameSelectors: [".nickname"] }), true);
 });
 
 test("rejects invalid ids, names, colors and urls", () => {

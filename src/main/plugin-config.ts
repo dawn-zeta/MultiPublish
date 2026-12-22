@@ -356,9 +356,21 @@ const parseTimeouts = (value: unknown): PluginTimeouts | string => {
   };
 };
 
+export function hasCustomLoginConfig(login: PluginLoginConfig | undefined): boolean {
+  if (!login) return false;
+  return Boolean(
+    login.hosts?.length ||
+      login.loggedOutPathPattern ||
+      login.loginSelectors?.length ||
+      login.loggedInSelectors?.length ||
+      login.loginTextPatterns?.length ||
+      login.nameSelectors?.length,
+  );
+}
+
 export function parsePluginConfig(
   raw: unknown,
-  reservedIds: Set<string> = builtinPlatformIds,
+  builtinIds: Set<string> = builtinPlatformIds,
 ): ParsePluginResult {
   if (!isRecord(raw)) return { ok: false, error: "插件配置必须是 JSON 对象" };
   if (!isString(raw.id) || !PLUGIN_ID_PATTERN.test(raw.id))
@@ -366,8 +378,7 @@ export function parsePluginConfig(
       ok: false,
       error: "id 必须是小写字母开头的 2~40 位小写字母、数字、- 或 _",
     };
-  if (reservedIds.has(raw.id))
-    return { ok: false, error: `id「${raw.id}」已被内置平台占用，请换一个 id` };
+  const isBuiltin = builtinIds.has(raw.id);
   if (!isString(raw.name) || !raw.name.trim() || raw.name.length > 30)
     return { ok: false, error: "name 必须是 1~30 个字符的显示名称" };
   if (!isString(raw.color) || !/^#[0-9a-fA-F]{6}$/.test(raw.color))
@@ -393,20 +404,29 @@ export function parsePluginConfig(
   }
   const login = parseLogin(raw.login);
   if (typeof login === "string") return { ok: false, error: login };
-  if (!isRecord(raw.publish))
+  let publishRaw: unknown = raw.publish;
+  if (publishRaw === undefined && isBuiltin) publishRaw = {};
+  if (!isRecord(publishRaw))
     return { ok: false, error: "缺少 publish 配置对象" };
-  if (!Array.isArray(raw.publish.steps) || !raw.publish.steps.length)
+  let stepsRaw: unknown = publishRaw.steps;
+  if (stepsRaw === undefined && isBuiltin) stepsRaw = [];
+  if (!Array.isArray(stepsRaw))
+    return {
+      ok: false,
+      error: isBuiltin ? "publish.steps 必须是数组" : "publish.steps 必须是非空数组",
+    };
+  if (!stepsRaw.length && !isBuiltin)
     return { ok: false, error: "publish.steps 必须是非空数组" };
-  for (let index = 0; index < raw.publish.steps.length; index++) {
-    const step = raw.publish.steps[index];
+  for (let index = 0; index < stepsRaw.length; index++) {
+    const step = stepsRaw[index];
     if (!isRecord(step))
       return { ok: false, error: `steps[${index}] 必须是对象` };
     const error = checkActionFields(step, index);
     if (error) return { ok: false, error };
   }
-  const verify = parseVerify(raw.publish.verify);
+  const verify = parseVerify(publishRaw.verify);
   if (typeof verify === "string") return { ok: false, error: verify };
-  const timeouts = parseTimeouts(raw.publish.timeouts);
+  const timeouts = parseTimeouts(publishRaw.timeouts);
   if (typeof timeouts === "string") return { ok: false, error: timeouts };
   return {
     ok: true,
@@ -422,7 +442,7 @@ export function parsePluginConfig(
       declareOriginal: raw.declareOriginal === true || undefined,
       login,
       publish: {
-        steps: raw.publish.steps as PluginStep[],
+        steps: stepsRaw as PluginStep[],
         verify,
         timeouts,
       },

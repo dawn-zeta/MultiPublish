@@ -15,6 +15,25 @@ contextBridge.exposeInMainWorld("multiPublish", {
   getPlugins: () => ipcRenderer.invoke("plugins:list"),
   reloadPlugins: () => ipcRenderer.invoke("plugins:reload"),
   openPluginDir: () => ipcRenderer.invoke("plugins:open-dir"),
+  importPluginFile: () => ipcRenderer.invoke("plugins:import-file"),
+  importPluginText: (text: string, fileNameHint?: string) =>
+    ipcRenderer.invoke("plugins:import-text", text, fileNameHint),
+  readPluginText: (fileName: string) =>
+    ipcRenderer.invoke("plugins:read-text", fileName),
+  updatePlugin: (fileName: string, text: string) =>
+    ipcRenderer.invoke("plugins:update", fileName, text),
+  exportPlugin: (fileName: string) =>
+    ipcRenderer.invoke("plugins:export", fileName),
+  removePlugin: (fileName: string) =>
+    ipcRenderer.invoke("plugins:remove", fileName),
+  readBuiltinPluginText: (id: string) =>
+    ipcRenderer.invoke("plugins:read-builtin-text", id),
+  saveBuiltinPlugin: (id: string, text: string) =>
+    ipcRenderer.invoke("plugins:save-builtin", id, text),
+  resetBuiltinPlugin: (id: string) =>
+    ipcRenderer.invoke("plugins:reset-builtin", id),
+  exportBuiltinPlugin: (id: string) =>
+    ipcRenderer.invoke("plugins:export-builtin", id),
   addAccount: (x: AccountInput) => ipcRenderer.invoke("account:add", x),
   removeAccount: (id: string) => ipcRenderer.invoke("account:remove", id),
   setAccountSelection: (type: ContentType, accountIds: string[]) =>

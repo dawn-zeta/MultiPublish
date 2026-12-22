@@ -18,12 +18,20 @@ import { BrowserManager, chromeUserAgent } from "./browser-manager";
 import { attachWindowDiagnostics } from "./runtime-guard";
 import {
   ensurePluginDir,
+  findPluginByFile,
   getPluginDir,
-  getPluginErrors,
+  getPluginSnapshot,
   getPlatformDefinition,
-  listPlatformDefinitions,
+  importPluginText,
   loadPlugins,
+  readBuiltinPluginText,
+  readPluginText,
   reloadPlugins,
+  removePlugin,
+  resetBuiltinPlugin,
+  saveBuiltinPluginText,
+  updatePlugin,
+  type PluginActionResult,
 } from "./plugin-registry";
 import type {
   AccountInput,
@@ -40,6 +48,8 @@ let browsers: BrowserManager | null = null;
 let quittingAfterSessionFlush = false;
 const store = new JsonStore();
 const execFileAsync = promisify(execFile);
+const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
 let verifiedFfmpegBinary: string | undefined;
 async function getFfmpegBinary() {
   if (verifiedFfmpegBinary) return verifiedFfmpegBinary;
@@ -804,17 +814,140 @@ function ipc() {
     await shell.openExternal(parsed.toString());
   });
   ipcMain.handle("data:recovery", () => store.getRecovery());
-  ipcMain.handle("plugins:list", () => ({
-    dir: getPluginDir(),
-    platforms: listPlatformDefinitions(),
-    errors: getPluginErrors(),
-  }));
+  ipcMain.handle("plugins:list", () => getPluginSnapshot());
   ipcMain.handle("plugins:reload", () => reloadPlugins());
   ipcMain.handle("plugins:open-dir", async () => {
     const dir = await ensurePluginDir();
     const error = await shell.openPath(dir);
     if (error) throw new Error("打开插件目录失败：" + error);
   });
+  ipcMain.handle("plugins:import-file", async (): Promise<PluginActionResult> => {
+    if (!win) return { ok: false, message: "导入失败：窗口不可用" };
+    const result = await dialog.showOpenDialog(win, {
+      title: "导入插件配置",
+      properties: ["openFile"],
+      filters: [{ name: "插件配置 (JSON)", extensions: ["json"] }],
+    });
+    const filePath = result.filePaths[0];
+    if (result.canceled || !filePath)
+      return { ok: false, cancelled: true, message: "已取消导入" };
+    let text: string;
+    try {
+      text = await fs.readFile(filePath, "utf8");
+    } catch (error) {
+      return { ok: false, message: "读取文件失败：" + errorMessage(error) };
+    }
+    return importPluginText(text, path.basename(filePath));
+  });
+  ipcMain.handle(
+    "plugins:import-text",
+    (_e, text: string, fileNameHint?: string) =>
+      importPluginText(
+        String(text ?? ""),
+        typeof fileNameHint === "string" ? fileNameHint : undefined,
+      ),
+  );
+  ipcMain.handle("plugins:read-text", async (_e, fileName: string) => {
+    const text = await readPluginText(String(fileName ?? ""));
+    return text === undefined ? null : text;
+  });
+  ipcMain.handle("plugins:update", (_e, fileName: string, text: string) =>
+    updatePlugin(String(fileName ?? ""), String(text ?? "")),
+  );
+  ipcMain.handle("plugins:remove", (_e, fileName: string) =>
+    removePlugin(String(fileName ?? "")),
+  );
+  ipcMain.handle(
+    "plugins:export",
+    async (_e, fileName: string): Promise<PluginActionResult> => {
+      const name = String(fileName ?? "");
+      const text = await readPluginText(name);
+      if (text === undefined)
+        return { ok: false, message: "导出失败：读取插件文件失败" };
+      if (!win) return { ok: false, message: "导出失败：窗口不可用" };
+      let defaultDir: string;
+      try {
+        defaultDir = app.getPath("documents");
+      } catch {
+        defaultDir = getPluginDir();
+      }
+      const result = await dialog.showSaveDialog(win, {
+        title: "导出插件配置",
+        defaultPath: path.join(defaultDir, name),
+        filters: [{ name: "插件配置 (JSON)", extensions: ["json"] }],
+      });
+      if (result.canceled || !result.filePath)
+        return { ok: false, cancelled: true, message: "已取消导出" };
+      try {
+        await fs.writeFile(result.filePath, text, "utf8");
+      } catch (error) {
+        return {
+          ok: false,
+          message: "导出失败：无法写入所选位置：" + errorMessage(error),
+        };
+      }
+      const info = findPluginByFile(name);
+      return {
+        ok: true,
+        message: `已导出插件「${info?.name ?? name}」：${path.basename(result.filePath)}`,
+      };
+    },
+  );
+  ipcMain.handle(
+    "plugins:read-builtin-text",
+    async (_e, id: string): Promise<string | null> => {
+      const text = await readBuiltinPluginText(String(id ?? ""));
+      return text === undefined ? null : text;
+    },
+  );
+  ipcMain.handle(
+    "plugins:save-builtin",
+    (_e, id: string, text: string): Promise<PluginActionResult> =>
+      saveBuiltinPluginText(String(id ?? ""), String(text ?? "")),
+  );
+  ipcMain.handle(
+    "plugins:reset-builtin",
+    (_e, id: string): Promise<PluginActionResult> =>
+      resetBuiltinPlugin(String(id ?? "")),
+  );
+  ipcMain.handle(
+    "plugins:export-builtin",
+    async (_e, id: string): Promise<PluginActionResult> => {
+      const builtinId = String(id ?? "");
+      const text = await readBuiltinPluginText(builtinId);
+      if (text === undefined)
+        return { ok: false, message: "导出失败：未知的内置平台" };
+      const snapshot = getPluginSnapshot();
+      const info = snapshot.builtins.find((item) => item.id === builtinId);
+      if (!info) return { ok: false, message: "导出失败：未知的内置平台" };
+      if (!win) return { ok: false, message: "导出失败：窗口不可用" };
+      let defaultDir: string;
+      try {
+        defaultDir = app.getPath("documents");
+      } catch {
+        defaultDir = getPluginDir();
+      }
+      const result = await dialog.showSaveDialog(win, {
+        title: "导出内置平台配置",
+        defaultPath: path.join(defaultDir, `${builtinId}.json`),
+        filters: [{ name: "插件配置 (JSON)", extensions: ["json"] }],
+      });
+      if (result.canceled || !result.filePath)
+        return { ok: false, cancelled: true, message: "已取消导出" };
+      try {
+        await fs.writeFile(result.filePath, text, "utf8");
+      } catch (error) {
+        return {
+          ok: false,
+          message: "导出失败：无法写入所选位置：" + errorMessage(error),
+        };
+      }
+      return {
+        ok: true,
+        message: `已导出内置平台「${info.name}」：${path.basename(result.filePath)}`,
+      };
+    },
+  );
   ipcMain.handle("browser:close", (_e, id: string) => browsers?.close(id));
   ipcMain.handle("account:add", (_e, input: AccountInput) =>
     store.update((d) => {

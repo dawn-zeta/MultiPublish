@@ -12,9 +12,32 @@ declare global {
     file: string;
     error: string;
   }
+  interface PluginInfo {
+    file: string;
+    id: string;
+    name: string;
+    version?: string;
+    author?: string;
+  }
+  interface BuiltinPluginInfo {
+    id: string;
+    name: string;
+    color: string;
+    overridden: boolean;
+    file?: string;
+    version?: string;
+    author?: string;
+  }
+  interface PluginActionResult {
+    ok: boolean;
+    message: string;
+    cancelled?: boolean;
+  }
   interface PluginSnapshot {
     dir: string;
     platforms: PlatformDefinition[];
+    plugins: PluginInfo[];
+    builtins: BuiltinPluginInfo[];
     errors: PluginErrorInfo[];
   }
   interface Window {
@@ -29,6 +52,22 @@ declare global {
       getPlugins(): Promise<PluginSnapshot>;
       reloadPlugins(): Promise<PluginSnapshot>;
       openPluginDir(): Promise<void>;
+      importPluginFile(): Promise<PluginActionResult>;
+      importPluginText(
+        text: string,
+        fileNameHint?: string,
+      ): Promise<PluginActionResult>;
+      readPluginText(fileName: string): Promise<string | null>;
+      updatePlugin(
+        fileName: string,
+        text: string,
+      ): Promise<PluginActionResult>;
+      exportPlugin(fileName: string): Promise<PluginActionResult>;
+      removePlugin(fileName: string): Promise<PluginActionResult>;
+      readBuiltinPluginText(id: string): Promise<string | null>;
+      saveBuiltinPlugin(id: string, text: string): Promise<PluginActionResult>;
+      resetBuiltinPlugin(id: string): Promise<PluginActionResult>;
+      exportBuiltinPlugin(id: string): Promise<PluginActionResult>;
       checkUpdate(): Promise<UpdateCheckResult>;
       openUpdateUrl(url: string): Promise<void>;
       addAccount(x: AccountInput): Promise<AppData>;

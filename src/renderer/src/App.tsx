@@ -54,6 +54,10 @@ const fallbackPlatform = (id: string): PlatformDefinition => ({
   homeUrl: "",
   publishUrl: "",
 });
+const errorText = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+const isEditablePluginFile = (file: string): boolean =>
+  !/[\\/:*?"<>|]/.test(file) && file.toLowerCase().endsWith(".json");
 const empty: AppData = {
   accounts: [],
   drafts: [],
@@ -81,9 +85,22 @@ function Main() {
       useState<PlatformDefinition[]>(builtinPlatforms),
     [pluginDir, setPluginDir] = useState(""),
     [pluginErrors, setPluginErrors] = useState<PluginErrorInfo[]>([]),
+    [pluginList, setPluginList] = useState<PluginInfo[]>([]),
+    [builtinList, setBuiltinList] = useState<BuiltinPluginInfo[]>([]),
     [pluginReloading, setPluginReloading] = useState(false),
+    [pluginBusy, setPluginBusy] = useState(false),
+    [editFile, setEditFile] = useState<string | null>(null),
+    [editBuiltinId, setEditBuiltinId] = useState<string | null>(null),
+    [editText, setEditText] = useState(""),
+    [editMessage, setEditMessage] = useState(""),
+    [pasteOpen, setPasteOpen] = useState(false),
+    [pasteText, setPasteText] = useState(""),
+    [pasteMessage, setPasteMessage] = useState(""),
+    [removeFile, setRemoveFile] = useState<string | null>(null),
+    [resetBuiltinId, setResetBuiltinId] = useState<string | null>(null),
     [checkingUpdate, setCheckingUpdate] = useState(false),
     [updateInfo, setUpdateInfo] = useState<UpdateCheckSuccess | null>(null),
+    editorRef = useRef<HTMLDivElement>(null),
     host = useRef<HTMLDivElement>(null);
   const platformMap = useMemo(
     () =>
@@ -97,7 +114,224 @@ function Main() {
   const syncPlugins = (snapshot: PluginSnapshot) => {
     setPlatformList(snapshot.platforms);
     setPluginDir(snapshot.dir);
+    setPluginList(snapshot.plugins ?? []);
+    setBuiltinList(snapshot.builtins ?? []);
     setPluginErrors(snapshot.errors);
+  };
+  const resetPluginPanels = () => {
+    setEditFile(null);
+    setEditBuiltinId(null);
+    setEditText("");
+    setEditMessage("");
+    setPasteOpen(false);
+    setPasteText("");
+    setPasteMessage("");
+    setRemoveFile(null);
+    setResetBuiltinId(null);
+  };
+  const refreshPlugins = async () => {
+    syncPlugins(await window.multiPublish.getPlugins());
+  };
+  const startEditPlugin = async (file: string) => {
+    try {
+      const text = await window.multiPublish.readPluginText(file);
+      if (text === null) {
+        message.error("读取插件文件失败：" + file);
+        return;
+      }
+      setPasteOpen(false);
+      setPasteText("");
+      setPasteMessage("");
+      setEditBuiltinId(null);
+      setEditFile(file);
+      setEditText(text);
+      setEditMessage("");
+    } catch (error) {
+      message.error("读取插件文件失败：" + errorText(error));
+    }
+  };
+  const startEditBuiltin = async (id: string) => {
+    try {
+      const text = await window.multiPublish.readBuiltinPluginText(id);
+      if (text === null) {
+        message.error("读取内置平台配置失败：" + id);
+        return;
+      }
+      setPasteOpen(false);
+      setPasteText("");
+      setPasteMessage("");
+      setEditFile(null);
+      setEditBuiltinId(id);
+      setEditText(text);
+      setEditMessage("");
+    } catch (error) {
+      message.error("读取内置平台配置失败：" + errorText(error));
+    }
+  };
+  const saveBuiltinEdit = async () => {
+    const id = editBuiltinId;
+    if (!id || pluginBusy || !editText.trim()) return;
+    setPluginBusy(true);
+    try {
+      const result = await window.multiPublish.saveBuiltinPlugin(id, editText);
+      if (result.ok) {
+        message.success(result.message);
+        setEditBuiltinId(null);
+        setEditText("");
+        setEditMessage("");
+      } else {
+        setEditMessage(result.message);
+        message.error(result.message);
+      }
+      await refreshPlugins();
+    } catch (error) {
+      const text = "保存失败：" + errorText(error);
+      setEditMessage(text);
+      message.error(text);
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+  const savePluginEdit = async () => {
+    if (editBuiltinId !== null) {
+      await saveBuiltinEdit();
+      return;
+    }
+    const file = editFile;
+    if (!file || pluginBusy || !editText.trim()) return;
+    setPluginBusy(true);
+    try {
+      const result = await window.multiPublish.updatePlugin(file, editText);
+      if (result.ok) {
+        message.success(result.message);
+        setEditFile(null);
+        setEditText("");
+        setEditMessage("");
+      } else {
+        setEditMessage(result.message);
+        message.error(result.message);
+      }
+      await refreshPlugins();
+    } catch (error) {
+      const text = "修改失败：" + errorText(error);
+      setEditMessage(text);
+      message.error(text);
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+  const importPluginFromFile = async () => {
+    if (pluginBusy) return;
+    setPluginBusy(true);
+    try {
+      const result = await window.multiPublish.importPluginFile();
+      if (result.cancelled) return;
+      if (result.ok) message.success(result.message);
+      else message.error(result.message);
+      await refreshPlugins();
+    } catch (error) {
+      message.error("导入失败：" + errorText(error));
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+  const importPluginFromPaste = async () => {
+    if (pluginBusy || !pasteText.trim()) return;
+    setPluginBusy(true);
+    try {
+      const result = await window.multiPublish.importPluginText(
+        pasteText,
+        "plugin.json",
+      );
+      if (result.ok) {
+        message.success(result.message);
+        setPasteOpen(false);
+        setPasteText("");
+        setPasteMessage("");
+        await refreshPlugins();
+      } else {
+        setPasteMessage(result.message);
+        message.error(result.message);
+      }
+    } catch (error) {
+      const text = "导入失败：" + errorText(error);
+      setPasteMessage(text);
+      message.error(text);
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+  const exportPluginFile = async (file: string) => {
+    if (pluginBusy) return;
+    setPluginBusy(true);
+    try {
+      const result = await window.multiPublish.exportPlugin(file);
+      if (result.cancelled) return;
+      if (result.ok) message.success(result.message);
+      else message.error(result.message);
+    } catch (error) {
+      message.error("导出失败：" + errorText(error));
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+  const exportBuiltin = async (id: string) => {
+    if (pluginBusy) return;
+    setPluginBusy(true);
+    try {
+      const result = await window.multiPublish.exportBuiltinPlugin(id);
+      if (result.cancelled) return;
+      if (result.ok) message.success(result.message);
+      else message.error(result.message);
+    } catch (error) {
+      message.error("导出失败：" + errorText(error));
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+  const confirmResetBuiltin = async () => {
+    const id = resetBuiltinId;
+    if (!id || pluginBusy) return;
+    setPluginBusy(true);
+    try {
+      const result = await window.multiPublish.resetBuiltinPlugin(id);
+      setResetBuiltinId(null);
+      if (editBuiltinId === id) {
+        setEditBuiltinId(null);
+        setEditText("");
+        setEditMessage("");
+      }
+      if (result.ok) message.success(result.message);
+      else message.error(result.message);
+      await refreshPlugins();
+    } catch (error) {
+      setResetBuiltinId(null);
+      message.error("恢复默认失败：" + errorText(error));
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+  const confirmRemovePlugin = async () => {
+    const file = removeFile;
+    if (!file || pluginBusy) return;
+    setPluginBusy(true);
+    try {
+      const result = await window.multiPublish.removePlugin(file);
+      setRemoveFile(null);
+      if (editFile === file) {
+        setEditFile(null);
+        setEditText("");
+        setEditMessage("");
+      }
+      if (result.ok) message.success(result.message);
+      else message.error(result.message);
+      await refreshPlugins();
+    } catch (error) {
+      setRemoveFile(null);
+      message.error("移除失败：" + errorText(error));
+    } finally {
+      setPluginBusy(false);
+    }
   };
   const refresh = () => window.multiPublish.getData().then(setData);
   useEffect(() => {
@@ -120,6 +354,18 @@ function Main() {
       })
       .catch(() => undefined);
   }, []);
+  useEffect(() => {
+    if (editFile === null && editBuiltinId === null && !pasteOpen) return;
+    const timer = setTimeout(
+      () =>
+        editorRef.current?.scrollIntoView({
+          block: "nearest",
+          behavior: "smooth",
+        }),
+      80,
+    );
+    return () => clearTimeout(timer);
+  }, [editFile, editBuiltinId, pasteOpen]);
   useEffect(() => {
     if (page !== "accounts") {
       window.multiPublish.hideBrowser();
@@ -167,6 +413,7 @@ function Main() {
     const result = await window.multiPublish.addAccount({ platform });
     const account = result.accounts.at(-1)!;
     setData(result);
+    resetPluginPanels();
     setAddOpen(false);
     await choose(account);
     message.info("请在平台官方页面扫码登录，登录后将自动读取账号名称");
@@ -394,9 +641,11 @@ function Main() {
       </Content>
       <Modal
         title="添加账号"
-        width={760}
+        width={820}
+        styles={{ body: { maxHeight: "64vh", overflowY: "auto" } }}
         open={addOpen}
         onCancel={async () => {
+          resetPluginPanels();
           setAddOpen(false);
           if (active) await window.multiPublish.showBrowser(active);
         }}
@@ -410,14 +659,6 @@ function Main() {
               >
                 插件目录：{pluginDir || "加载中…"}
               </Typography.Text>
-              {pluginErrors.length > 0 && (
-                <Typography.Text type="danger" className="plugin-errors">
-                  {pluginErrors.length} 个插件未加载：
-                  {pluginErrors
-                    .map((item) => `${item.file}（${item.error}）`)
-                    .join("；")}
-                </Typography.Text>
-              )}
             </div>
             <Space>
               <Button
@@ -425,12 +666,7 @@ function Main() {
                   window.multiPublish
                     .openPluginDir()
                     .catch((error) =>
-                      message.error(
-                        "打开插件目录失败：" +
-                          (error instanceof Error
-                            ? error.message
-                            : String(error)),
-                      ),
+                      message.error("打开插件目录失败：" + errorText(error)),
                     )
                 }
               >
@@ -452,12 +688,7 @@ function Main() {
                         `已刷新，共 ${snapshot.platforms.length} 个平台`,
                       );
                   } catch (error) {
-                    message.error(
-                      "刷新插件失败：" +
-                        (error instanceof Error
-                          ? error.message
-                          : String(error)),
-                    );
+                    message.error("刷新插件失败：" + errorText(error));
                   } finally {
                     setPluginReloading(false);
                   }
@@ -470,7 +701,8 @@ function Main() {
         }
       >
         <Typography.Text type="secondary">
-          点击平台后将直接进入官方扫码登录页面；把插件 JSON 放进插件目录并刷新即可新增平台
+          点击平台后将直接进入官方扫码登录页面；也可以导入、编辑或导出
+          JSON 插件配置来新增平台或调整内置平台，保存后立即生效
         </Typography.Text>
         <div className="platform-picker">
           {platformList.map((p) => (
@@ -481,6 +713,324 @@ function Main() {
             </button>
           ))}
         </div>
+        <div className="plugin-manager">
+          <div className="plugin-manager-head">
+            <Typography.Text strong>
+              插件扩展（JSON 配置）
+            </Typography.Text>
+            <Space size={8}>
+              <Button
+                size="small"
+                disabled={pluginBusy}
+                onClick={importPluginFromFile}
+              >
+                导入插件文件
+              </Button>
+              <Button
+                size="small"
+                disabled={pluginBusy}
+                onClick={() => {
+                  const open = !pasteOpen;
+                  setPasteOpen(open);
+                  if (open) {
+                    setEditFile(null);
+                    setEditBuiltinId(null);
+                    setEditText("");
+                    setEditMessage("");
+                    setPasteMessage("");
+                  }
+                }}
+              >
+                粘贴 JSON 导入
+              </Button>
+            </Space>
+          </div>
+          <Typography.Text type="secondary" className="plugin-manager-desc">
+            已加载 {pluginList.length} 个自定义插件，内置平台 {builtinList.length} 个
+            {pluginErrors.length > 0
+              ? `，${pluginErrors.length} 个文件未加载`
+              : ""}
+            ；均可编辑与导出，保存后立即生效
+          </Typography.Text>
+          {editFile !== null || editBuiltinId !== null ? (
+            <div className="plugin-editor" ref={editorRef}>
+              <Typography.Text className="plugin-editor-title">
+                {editBuiltinId !== null
+                  ? `编辑内置平台配置：${builtinList.find((item) => item.id === editBuiltinId)?.name ?? editBuiltinId}（${editBuiltinId}）`
+                  : `编辑插件文件：${editFile}`}
+              </Typography.Text>
+              {editBuiltinId !== null && (
+                <Typography.Text type="secondary" className="plugin-manager-desc">
+                  {`保存后生成覆盖配置并立即生效：publish.steps 留空沿用内置发布引擎（仅应用改动的名称、颜色、地址与验真参数）；填写 steps 则改用 JSON 配方接管发布`}
+                </Typography.Text>
+              )}
+              <Input.TextArea
+                value={editText}
+                onChange={(e) => setEditText(e.target.value)}
+                autoSize={{ minRows: 8, maxRows: 12 }}
+                spellCheck={false}
+                className="plugin-editor-text"
+                placeholder="插件 JSON"
+              />
+              {editMessage && (
+                <Typography.Text
+                  type="danger"
+                  className="plugin-inline-message"
+                >
+                  {editMessage}
+                </Typography.Text>
+              )}
+              <div className="plugin-editor-actions">
+                <Button
+                  onClick={() => {
+                    setEditFile(null);
+                    setEditBuiltinId(null);
+                    setEditText("");
+                    setEditMessage("");
+                  }}
+                >
+                  取消编辑
+                </Button>
+                <Button
+                  type="primary"
+                  disabled={!editText.trim()}
+                  loading={pluginBusy}
+                  onClick={savePluginEdit}
+                >
+                  保存修改
+                </Button>
+              </div>
+            </div>
+          ) : pasteOpen ? (
+            <div className="plugin-editor" ref={editorRef}>
+              <Typography.Text className="plugin-editor-title">
+                粘贴 JSON 导入新插件
+              </Typography.Text>
+              <Input.TextArea
+                value={pasteText}
+                onChange={(e) => setPasteText(e.target.value)}
+                autoSize={{ minRows: 8, maxRows: 12 }}
+                spellCheck={false}
+                className="plugin-editor-text"
+                placeholder="在此粘贴与桌面端相同格式的插件 JSON…"
+              />
+              {pasteMessage && (
+                <Typography.Text
+                  type="danger"
+                  className="plugin-inline-message"
+                >
+                  {pasteMessage}
+                </Typography.Text>
+              )}
+              <div className="plugin-editor-actions">
+                <Button
+                  onClick={() => {
+                    setPasteOpen(false);
+                    setPasteText("");
+                    setPasteMessage("");
+                  }}
+                >
+                  取消
+                </Button>
+                <Button
+                  type="primary"
+                  disabled={!pasteText.trim()}
+                  loading={pluginBusy}
+                  onClick={importPluginFromPaste}
+                >
+                  导入
+                </Button>
+              </div>
+            </div>
+          ) : null}
+          {builtinList.length > 0 && (
+            <div className="plugin-section">
+              <Typography.Text
+                type="secondary"
+                className="plugin-section-title"
+              >
+                内置平台（{builtinList.length}）· 可编辑与导出，保存后立即生效
+              </Typography.Text>
+              {builtinList.map((b) => (
+                <div className="plugin-row" key={b.id}>
+                  <div className="plugin-row-info">
+                    <Typography.Text strong>
+                      {b.name}（{b.id}）{b.version ? ` v${b.version}` : ""}
+                    </Typography.Text>
+                    <Typography.Text
+                      type="secondary"
+                      className="plugin-row-sub"
+                    >
+                      {b.overridden && b.file
+                        ? `已覆盖默认配置：${b.file}${b.author ? ` · 作者 ${b.author}` : ""}`
+                        : "默认内置配置（未覆盖）"}
+                    </Typography.Text>
+                  </div>
+                  <Space size={0}>
+                    <Button
+                      size="small"
+                      type="link"
+                      disabled={pluginBusy}
+                      onClick={() => startEditBuiltin(b.id)}
+                    >
+                      编辑
+                    </Button>
+                    <Button
+                      size="small"
+                      type="link"
+                      disabled={pluginBusy}
+                      onClick={() => exportBuiltin(b.id)}
+                    >
+                      导出
+                    </Button>
+                    {b.overridden && (
+                      <Button
+                        size="small"
+                        type="link"
+                        danger
+                        disabled={pluginBusy}
+                        onClick={() => setResetBuiltinId(b.id)}
+                      >
+                        恢复默认
+                      </Button>
+                    )}
+                  </Space>
+                </div>
+              ))}
+            </div>
+          )}
+          {pluginList.length > 0 && (
+            <div className="plugin-section">
+              <Typography.Text
+                type="secondary"
+                className="plugin-section-title"
+              >
+                已加载的自定义插件（{pluginList.length}）
+              </Typography.Text>
+              {pluginList.map((p) => (
+                <div className="plugin-row" key={p.file}>
+                  <div className="plugin-row-info">
+                    <Typography.Text strong>
+                      {p.name}（{p.id}）{p.version ? ` v${p.version}` : ""}
+                    </Typography.Text>
+                    <Typography.Text
+                      type="secondary"
+                      className="plugin-row-sub"
+                    >
+                      文件：{p.file}
+                      {p.author ? ` · 作者 ${p.author}` : ""}
+                    </Typography.Text>
+                  </div>
+                  <Space size={0}>
+                    <Button
+                      size="small"
+                      type="link"
+                      disabled={pluginBusy}
+                      onClick={() => startEditPlugin(p.file)}
+                    >
+                      编辑
+                    </Button>
+                    <Button
+                      size="small"
+                      type="link"
+                      disabled={pluginBusy}
+                      onClick={() => exportPluginFile(p.file)}
+                    >
+                      导出
+                    </Button>
+                    <Button
+                      size="small"
+                      type="link"
+                      danger
+                      disabled={pluginBusy}
+                      onClick={() => setRemoveFile(p.file)}
+                    >
+                      移除
+                    </Button>
+                  </Space>
+                </div>
+              ))}
+            </div>
+          )}
+          {pluginErrors.length > 0 && (
+            <div className="plugin-section">
+              <Typography.Text
+                type="warning"
+                className="plugin-section-title"
+              >
+                {pluginErrors.length} 个插件未加载：
+              </Typography.Text>
+              {pluginErrors.map((item, index) => (
+                <div className="plugin-row" key={item.file + "-" + index}>
+                  <Typography.Text
+                    type="danger"
+                    className="plugin-row-info plugin-row-error"
+                  >
+                    {item.file}（{item.error}）
+                  </Typography.Text>
+                  {isEditablePluginFile(item.file) && (
+                    <Space size={0}>
+                      <Button
+                        size="small"
+                        type="link"
+                        disabled={pluginBusy}
+                        onClick={() => startEditPlugin(item.file)}
+                      >
+                        编辑
+                      </Button>
+                      <Button
+                        size="small"
+                        type="link"
+                        danger
+                        disabled={pluginBusy}
+                        onClick={() => setRemoveFile(item.file)}
+                      >
+                        移除
+                      </Button>
+                    </Space>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Modal>
+      <Modal
+        title="移除插件？"
+        open={removeFile !== null}
+        okText="移除"
+        cancelText="取消"
+        okButtonProps={{ danger: true, loading: pluginBusy }}
+        onCancel={() => setRemoveFile(null)}
+        onOk={confirmRemovePlugin}
+      >
+        <Typography.Text>
+          {`将删除插件文件「${removeFile ?? ""}」并重新加载插件列表。已创建的账号和任务会保留，但该平台在重新导入插件前无法登录或自动发布。`}
+        </Typography.Text>
+      </Modal>
+      <Modal
+        title="恢复内置平台默认配置？"
+        open={resetBuiltinId !== null}
+        okText="恢复默认"
+        cancelText="取消"
+        okButtonProps={{ danger: true, loading: pluginBusy }}
+        onCancel={() => setResetBuiltinId(null)}
+        onOk={confirmResetBuiltin}
+      >
+        <Typography.Text>
+          {(() => {
+            const info = builtinList.find(
+              (item) => item.id === resetBuiltinId,
+            );
+            const label = info
+              ? `${info.name}（${info.id}）`
+              : resetBuiltinId ?? "";
+            const file = info?.file
+              ? `「${info.file}」`
+              : "文件";
+            return `将删除内置平台「${label}」的覆盖配置${file}并重新加载，恢复为软件内置的默认配置；已创建的账号和任务不受影响。`;
+          })()}
+        </Typography.Text>
       </Modal>
       <Modal
         title={`发现新版本 v${updateInfo?.latestVersion ?? ""}`}
