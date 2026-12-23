@@ -1,13 +1,20 @@
-import { app, dialog, ipcMain, shell } from "electron";
+import { app, dialog, ipcMain, net, shell } from "electron";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type {
   AccountInput,
+  AppUpdateProgress,
   BrowserBounds,
   ContentType,
   PublishDraft,
 } from "../shared/types";
 import type { AppService } from "./app-service.ts";
+import { APP_VERSION } from "./app-version.ts";
+import {
+  installAppUpdate,
+  launchWindowsInstaller,
+  type UpdateFetch,
+} from "./app-updater.ts";
 import {
   ensurePluginDir,
   findPluginByFile,
@@ -24,10 +31,50 @@ export interface IpcContext {
 
 export function registerIpc(service: AppService, context: IpcContext): void {
   const win = () => context.getWindow();
+  let updateAbort: AbortController | undefined;
 
   ipcMain.handle("data:get", () => service.getData());
   ipcMain.handle("app:version", () => service.getVersion());
   ipcMain.handle("app:checkUpdate", () => service.checkAppUpdate());
+  ipcMain.handle("app:installUpdate", async (_e, rawUrl: string) => {
+    if (updateAbort) return { ok: false, message: "更新正在下载或安装中，请稍候" };
+    const controller = new AbortController();
+    updateAbort = controller;
+    const sendProgress = (progress: AppUpdateProgress) => {
+      const target = win();
+      if (target && !target.isDestroyed())
+        target.webContents.send("app:updateProgress", progress);
+    };
+    try {
+      const result = await installAppUpdate({
+        url: String(rawUrl ?? ""),
+        platform: process.platform,
+        isPackaged: app.isPackaged,
+        installDir: path.dirname(app.getPath("exe")),
+        downloadDir: path.join(app.getPath("temp"), "multipublish-updates"),
+        userAgent: "MultiPublish/" + APP_VERSION,
+        fetchImpl: net.fetch as unknown as UpdateFetch,
+        signal: controller.signal,
+        onProgress: sendProgress,
+        openPath: (filePath) => shell.openPath(filePath),
+        launchInstaller: launchWindowsInstaller,
+      });
+      if (result.ok && result.started) {
+        sendProgress({
+          phase: "installing",
+          message: result.message,
+          percent: 100,
+        });
+        setTimeout(() => app.quit(), 800);
+      }
+      return result;
+    } finally {
+      if (updateAbort === controller) updateAbort = undefined;
+    }
+  });
+  ipcMain.handle("app:cancelUpdate", () => {
+    updateAbort?.abort();
+  });
   ipcMain.handle("app:openUpdateUrl", async (_e, rawUrl: string) => {
     let parsed: URL;
     try {

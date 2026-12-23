@@ -57,6 +57,7 @@ import {
   type ProtocolKind,
 } from "./protocol-host.ts";
 import { registerIpc } from "./ipc-handlers.ts";
+import { APP_VERSION } from "./app-version.ts";
 import type { PublishDraft } from "../shared/types";
 const dir = path.dirname(fileURLToPath(import.meta.url));
 if (process.env.MULTIPUBLISH_USER_DATA_DIR)
@@ -776,7 +777,7 @@ const netFetch: FetchLike = (url, init) =>
 function protocolHostOptions(service: AppService): ProtocolHostOptions {
   return {
     service,
-    version: app.getVersion(),
+    version: APP_VERSION,
     env: process.env,
     fetchImpl: netFetch,
     logger: protocolKind ? protocolLog : (message) => console.warn(message),
@@ -908,7 +909,7 @@ if (!singleInstanceLock) {
       },
       getBrowserHost: () => browserHost,
       plugins: pluginFacade,
-      getVersion: () => app.getVersion(),
+      getVersion: () => APP_VERSION,
       fetchImpl: netFetch,
       userDataDir: app.getPath("userData"),
       pluginDir: getPluginDir(),

@@ -12,6 +12,7 @@ import {
   Layout,
   Menu,
   Modal,
+  Progress,
   Space,
   Table,
   Tag,
@@ -38,6 +39,7 @@ import dayjs from "dayjs";
 import type {
   Account,
   AppData,
+  AppUpdateProgress,
   ContentType,
   Platform,
   PublishDraft,
@@ -116,6 +118,10 @@ function Main() {
     [resetBuiltinId, setResetBuiltinId] = useState<string | null>(null),
     [checkingUpdate, setCheckingUpdate] = useState(false),
     [updateInfo, setUpdateInfo] = useState<UpdateCheckSuccess | null>(null),
+    [updateInstalling, setUpdateInstalling] = useState(false),
+    [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(
+      null,
+    ),
     [pageVersionReport, setPageVersionReport] =
       useState<PageVersionReport | null>(null),
     [pageVersionChecking, setPageVersionChecking] = useState(false),
@@ -470,6 +476,11 @@ function Main() {
     }
   };
   useEffect(() => {
+    return window.multiPublish.onUpdateProgress((progress) => {
+      setUpdateProgress(progress);
+    });
+  }, []);
+  useEffect(() => {
     let cancelled = false;
     window.multiPublish
       .getPageVersions()
@@ -591,6 +602,37 @@ function Main() {
     } finally {
       setCheckingUpdate(false);
     }
+  }
+  async function installUpdate() {
+    const url = updateInfo?.downloadUrl;
+    if (!url || updateInstalling) return;
+    setUpdateInstalling(true);
+    setUpdateProgress({ phase: "downloading", received: 0 });
+    try {
+      const result = await window.multiPublish.installUpdate(url);
+      if (!result.ok) {
+        setUpdateInstalling(false);
+        setUpdateProgress(null);
+        if (result.cancelled) message.info(result.message);
+        else message.error("更新失败：" + result.message);
+        return;
+      }
+      if (result.started) {
+        setUpdateProgress({ phase: "installing", message: result.message });
+        return;
+      }
+      setUpdateInstalling(false);
+      setUpdateProgress(null);
+      setUpdateInfo(null);
+      message.success(result.message, 6);
+    } catch (error) {
+      setUpdateInstalling(false);
+      setUpdateProgress(null);
+      message.error("更新失败：" + errorText(error));
+    }
+  }
+  function cancelUpdate() {
+    window.multiPublish.cancelUpdate().catch(() => undefined);
   }
   return (
     <Layout className="app">
@@ -1383,29 +1425,50 @@ function Main() {
       <Modal
         title={`发现新版本 v${updateInfo?.latestVersion ?? ""}`}
         open={!!updateInfo}
-        onCancel={() => setUpdateInfo(null)}
-        footer={[
-          <Button key="later" onClick={() => setUpdateInfo(null)}>
-            暂不更新
-          </Button>,
-          <Button
-            key="download"
-            type="primary"
-            disabled={!updateInfo?.releaseUrl}
-            onClick={() => {
-              const url = updateInfo?.releaseUrl;
-              if (!url) return;
-              window.multiPublish.openUpdateUrl(url).catch((error) =>
-                message.error(
-                  "打开下载页失败：" +
-                    (error instanceof Error ? error.message : String(error)),
-                ),
-              );
-            }}
-          >
-            打开下载页
-          </Button>,
-        ]}
+        closable={!updateInstalling}
+        maskClosable={!updateInstalling}
+        keyboard={!updateInstalling}
+        onCancel={() => {
+          if (!updateInstalling) setUpdateInfo(null);
+        }}
+        footer={
+          updateInstalling
+            ? [
+                <Button
+                  key="cancel"
+                  disabled={updateProgress?.phase !== "downloading"}
+                  onClick={cancelUpdate}
+                >
+                  取消下载
+                </Button>,
+              ]
+            : [
+                <Button key="later" onClick={() => setUpdateInfo(null)}>
+                  暂不更新
+                </Button>,
+                <Button
+                  key="install"
+                  type="primary"
+                  disabled={!updateInfo?.downloadUrl}
+                  onClick={installUpdate}
+                >
+                  立即更新
+                </Button>,
+                <Button
+                  key="release"
+                  type="link"
+                  onClick={() => {
+                    const url = updateInfo?.releaseUrl;
+                    if (!url) return;
+                    window.multiPublish.openUpdateUrl(url).catch((error) =>
+                      message.error("打开发布页失败：" + errorText(error)),
+                    );
+                  }}
+                >
+                  打开发布页
+                </Button>,
+              ]
+        }
       >
         {updateInfo && (
           <div className="update-dialog">
@@ -1421,11 +1484,39 @@ function Main() {
                   : ""}
               </p>
             )}
+            {updateInstalling && updateProgress && (
+              <div className="update-progress">
+                <Progress
+                  percent={updateProgress.percent ?? 0}
+                  status={
+                    updateProgress.phase === "installing" ? "success" : "active"
+                  }
+                  showInfo={updateProgress.percent !== undefined}
+                />
+                <Typography.Text
+                  type="secondary"
+                  className="update-progress-text"
+                >
+                  {updateProgress.phase === "installing"
+                    ? updateProgress.message ||
+                      "正在启动安装程序并重启应用…"
+                    : updateProgress.phase === "verifying"
+                      ? "下载完成，正在校验安装包…"
+                      : updateProgress.total
+                        ? `正在下载安装包… ${((updateProgress.received ?? 0) / 1048576).toFixed(1)} / ${(updateProgress.total / 1048576).toFixed(1)} MB`
+                        : `正在下载安装包… ${((updateProgress.received ?? 0) / 1048576).toFixed(1)} MB`}
+                </Typography.Text>
+              </div>
+            )}
             {updateInfo.notes && (
               <pre className="update-notes">{updateInfo.notes}</pre>
             )}
             <Typography.Text type="secondary">
-              点击「打开下载页」会在浏览器打开 GitHub Release，下载最新安装包后覆盖安装即可；安装前请先完全退出旧版本。
+              {updateInstalling
+                ? updateProgress?.phase === "installing"
+                  ? "应用即将退出，由安装程序完成覆盖安装后自动重新启动。"
+                  : "安装包正在后台下载，请保持应用运行；下载完成后会自动校验并启动安装。"
+                : "点击「立即更新」会在应用内下载并自动安装，安装完成后应用自动重启；更新前请确认没有正在进行的发布任务。"}
             </Typography.Text>
           </div>
         )}

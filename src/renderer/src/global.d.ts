@@ -1,6 +1,8 @@
 import type {
   AccountInput,
   AppData,
+  AppUpdateInstallResult,
+  AppUpdateProgress,
   BrowserBounds,
   ContentType,
   PluginUpdateCheckResult,
@@ -83,6 +85,11 @@ declare global {
       checkPluginUpdates(): Promise<PluginUpdateCheckResult>;
       updateRemotePlugins(ids?: string[]): Promise<PluginUpdateRunResult>;
       checkUpdate(): Promise<UpdateCheckResult>;
+      installUpdate(url: string): Promise<AppUpdateInstallResult>;
+      cancelUpdate(): Promise<void>;
+      onUpdateProgress(
+        callback: (progress: AppUpdateProgress) => void,
+      ): () => void;
       openUpdateUrl(url: string): Promise<void>;
       addAccount(x: AccountInput): Promise<AppData>;
       removeAccount(id: string): Promise<AppData>;

@@ -92,6 +92,21 @@ export interface UpdateCheckFailure {
 }
 export type UpdateCheckResult = UpdateCheckSuccess | UpdateCheckFailure;
 
+export type AppUpdatePhase = "downloading" | "verifying" | "installing";
+export interface AppUpdateProgress {
+  phase: AppUpdatePhase;
+  received?: number;
+  total?: number;
+  percent?: number;
+  message?: string;
+}
+export interface AppUpdateInstallResult {
+  ok: boolean;
+  message: string;
+  started?: boolean;
+  cancelled?: boolean;
+}
+
 export type PluginUpdateSkipReason =
   | "not-installed"
   | "engine"

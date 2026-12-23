@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer } from "electron";
 import type {
   AccountInput,
   AccountSelections,
+  AppUpdateInstallResult,
+  AppUpdateProgress,
   BrowserBounds,
   ContentType,
   PluginUpdateCheckResult,
@@ -22,6 +24,15 @@ contextBridge.exposeInMainWorld("multiPublish", {
     return () => ipcRenderer.removeListener("page-versions:updated", listener);
   },
   checkUpdate: () => ipcRenderer.invoke("app:checkUpdate"),
+  installUpdate: (url: string): Promise<AppUpdateInstallResult> =>
+    ipcRenderer.invoke("app:installUpdate", url),
+  cancelUpdate: (): Promise<void> => ipcRenderer.invoke("app:cancelUpdate"),
+  onUpdateProgress: (callback: (progress: AppUpdateProgress) => void) => {
+    const listener = (_event: unknown, progress: AppUpdateProgress) =>
+      callback(progress);
+    ipcRenderer.on("app:updateProgress", listener);
+    return () => ipcRenderer.removeListener("app:updateProgress", listener);
+  },
   openUpdateUrl: (url: string) => ipcRenderer.invoke("app:openUpdateUrl", url),
   getPlugins: () => ipcRenderer.invoke("plugins:list"),
   reloadPlugins: () => ipcRenderer.invoke("plugins:reload"),
