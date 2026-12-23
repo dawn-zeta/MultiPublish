@@ -11,6 +11,10 @@ import type {
   PlatformRuntime,
 } from "./types.ts";
 import { formatScheduleTime } from "./utils.ts";
+import {
+  getKeywords,
+  getKeywordExactSource,
+} from "../keywords.ts";
 
 function evaluateLogin(ctx: LoginContext): LoginDecision {
   return {
@@ -22,8 +26,18 @@ function evaluateLogin(ctx: LoginContext): LoginDecision {
 }
 
 async function editorReady(wc: WebContents): Promise<boolean> {
+  const coverWords = JSON.stringify(
+    getKeywords("toutiao", "overviewCoverWords"),
+  );
+  const settingsWords = JSON.stringify(
+    getKeywords("toutiao", "editorSettingsWords"),
+  );
   const ready = await wc.executeJavaScript(
-    "(()=>{const text=document.body?.innerText||'';const fields=[...document.querySelectorAll('input,textarea')].filter(e=>e.offsetParent!==null);const cover=/封面|上传封面/.test(text);const settings=/发布设置|发布视频/.test(text);return fields.length>0&&(settings||cover)})()",
+    "(()=>{const coverKw=" +
+      coverWords +
+      ";const settingsKw=" +
+      settingsWords +
+      ";const text=document.body?.innerText||'';const fields=[...document.querySelectorAll('input,textarea')].filter(e=>e.offsetParent!==null);const cover=coverKw.some(w=>text.includes(w));const settings=settingsKw.some(w=>text.includes(w));return fields.length>0&&(settings||cover)})()",
   );
   return Boolean(ready);
 }
@@ -39,19 +53,35 @@ async function setToutiaoSchedule(
   const body = await wc
     .executeJavaScript("document.body?.innerText||''")
     .catch(() => "");
-  if (/竖版视频[^\n]*不支持[^\n]*定时|不支持[^\n]*定时/.test(body))
+  const unsupportedWords = getKeywords("toutiao", "scheduleUnsupportedWords");
+  const unsupported = String(body)
+    .split(/\r?\n/)
+    .some(
+      (line) =>
+        unsupportedWords.length > 0 &&
+        unsupportedWords.every((word) => line.includes(word)),
+    );
+  if (unsupported)
     return {
       ok: false,
       note: "当前视频为竖版（9:16），头条平台明示竖版不支持定时发布；请用横版视频或改为立即发布",
     };
   const text = formatScheduleTime(scheduledAt);
   if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
+  const scheduleLabelSrc = JSON.stringify(
+    getKeywordExactSource("toutiao", "scheduleLabels"),
+  );
+  const timePlaceholders = JSON.stringify(
+    getKeywords("toutiao", "scheduleTimePlaceholders"),
+  );
   // 通用搜索"定时发布"开关（checkbox/switch）
   let toggled = false;
   for (let i = 0; i < 15 && !toggled; i++) {
     toggled = await wc
       .executeJavaScript(
-        "(()=>{const all=[...document.querySelectorAll('*')];const el=all.find(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&/^定时发布$/.test((e.textContent||'').trim())&&e.children.length<3});if(!el)return false;const cb=el.querySelector('input[type=checkbox],[role=switch]')||el.closest('label')?.querySelector('input[type=checkbox]');if(cb){if(cb.checked)return true;cb.click();return !!cb.checked}const sib=el.parentElement?.querySelector('[class*=switch]');if(sib){sib.click();return true}return false})()",
+        "(()=>{const labelRe=new RegExp(" +
+          scheduleLabelSrc +
+          ");const all=[...document.querySelectorAll('*')];const el=all.find(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&labelRe.test((e.textContent||'').trim())&&e.children.length<3});if(!el)return false;const cb=el.querySelector('input[type=checkbox],[role=switch]')||el.closest('label')?.querySelector('input[type=checkbox]');if(cb){if(cb.checked)return true;cb.click();return !!cb.checked}const sib=el.parentElement?.querySelector('[class*=switch]');if(sib){sib.click();return true}return false})()",
       )
       .catch(() => false);
     if (!toggled) await rt.sleep(1000);
@@ -63,7 +93,9 @@ async function setToutiaoSchedule(
   for (let i = 0; i < 15 && !found; i++) {
     found = await wc
       .executeJavaScript(
-        "(()=>{const ins=[...document.querySelectorAll('input')].filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.type==='text'&&(/时间|日期/.test(e.getAttribute('placeholder')||'')||!!e.getAttribute('format'))});const el=ins[ins.length-1];if(!el)return false;el.focus();el.select?.();return document.activeElement===el})()",
+        "(()=>{const phs=" +
+          timePlaceholders +
+          ";const ins=[...document.querySelectorAll('input')].filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.type==='text'&&(phs.some(w=>(e.getAttribute('placeholder')||'').includes(w))||!!e.getAttribute('format'))});const el=ins[ins.length-1];if(!el)return false;el.focus();el.select?.();return document.activeElement===el})()",
       )
       .catch(() => false);
     if (!found) await rt.sleep(1000);
@@ -77,7 +109,9 @@ async function setToutiaoSchedule(
   await rt.sleep(1500);
   const got = await wc
     .executeJavaScript(
-      "(()=>{const ins=[...document.querySelectorAll('input')].filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.type==='text'&&(/时间|日期/.test(e.getAttribute('placeholder')||'')||!!e.getAttribute('format'))});return ins[ins.length-1]?.value||''})()",
+      "(()=>{const phs=" +
+        timePlaceholders +
+        ";const ins=[...document.querySelectorAll('input')].filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&e.type==='text'&&(phs.some(w=>(e.getAttribute('placeholder')||'').includes(w))||!!e.getAttribute('format'))});return ins[ins.length-1]?.value||''})()",
     )
     .catch(() => "");
   await rt.log("toutiao-schedule-verify " + JSON.stringify({ want: text, got }));
@@ -121,9 +155,14 @@ async function injectToutiaoCover(
           returnByValue: true,
         });
       await rt.sleep(2500);
+      const appliedWords = JSON.stringify(
+        getKeywords("toutiao", "coverAppliedWords"),
+      );
       const applied = await wc
         .executeJavaScript(
-          "(()=>{const t=document.body?.innerText||'';return /重新上传封面|更换封面|裁剪完成|完成后无法继续编辑/.test(t)||!!document.querySelector('img[src^=\"blob:\"]')})()",
+          "(()=>{const kw=" +
+            appliedWords +
+            ";const t=document.body?.innerText||'';return kw.some(w=>t.includes(w))||!!document.querySelector('img[src^=\"blob:\"]')})()",
         )
         .catch(() => false);
       await rt.log(
@@ -153,9 +192,17 @@ async function dropToutiaoCover(
         ? "image/webp"
         : "image/jpeg";
     const name = path.basename(coverPath);
+    const dropWords = JSON.stringify(getKeywords("toutiao", "coverDropWords"));
+    const dropClassWords = JSON.stringify(
+      getKeywords("toutiao", "coverDropClassWords"),
+    );
     const result = (await wc
       .executeJavaScript(
-        "((b64,mime,name)=>{const bin=atob(b64);const arr=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i);const file=new File([arr],name,{type:mime});const dt=new DataTransfer();dt.items.add(file);const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const visible=e=>!!e&&e.getClientRects?.().length>0;const nodes=all(document).filter(e=>{if(!visible(e))return false;const t=(e.textContent||'').trim();const c=String(e.className||'');const r=e.getBoundingClientRect();return r.width>60&&r.height>40&&(/点击上传|拖拽|上传图片|本地上传|封面/.test(t)||/upload|drop|drag/i.test(c))}).sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height}).slice(0,8);let drops=0;for(const el of nodes){try{el.dispatchEvent(new DragEvent('dragenter',{dataTransfer:dt,bubbles:true,cancelable:true}));el.dispatchEvent(new DragEvent('dragover',{dataTransfer:dt,bubbles:true,cancelable:true}));el.dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true,cancelable:true}));drops++}catch(e){}}let inputs=0;for(const i of all(document).filter(e=>e.tagName==='INPUT'&&e.type==='file'&&!/video/i.test(e.accept||''))){try{i.files=dt.files;i.dispatchEvent(new Event('change',{bubbles:true}));i.dispatchEvent(new Event('input',{bubbles:true}));inputs++}catch(e){}}return{drops,inputs}})(" +
+        "((b64,mime,name)=>{const dropWords=" +
+          dropWords +
+          ";const dropClassWords=" +
+          dropClassWords +
+          ";const bin=atob(b64);const arr=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)arr[i]=bin.charCodeAt(i);const file=new File([arr],name,{type:mime});const dt=new DataTransfer();dt.items.add(file);const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const visible=e=>!!e&&e.getClientRects?.().length>0;const nodes=all(document).filter(e=>{if(!visible(e))return false;const t=(e.textContent||'').trim();const c=String(e.className||'').toLowerCase();const r=e.getBoundingClientRect();const clsHit=dropClassWords.some(w=>c.includes(w.toLowerCase()));const textHit=dropWords.some(w=>t.includes(w));return r.width>60&&r.height>40&&(textHit||clsHit)}).sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height}).slice(0,8);let drops=0;for(const el of nodes){try{el.dispatchEvent(new DragEvent('dragenter',{dataTransfer:dt,bubbles:true,cancelable:true}));el.dispatchEvent(new DragEvent('dragover',{dataTransfer:dt,bubbles:true,cancelable:true}));el.dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true,cancelable:true}));drops++}catch(e){}}let inputs=0;for(const i of all(document).filter(e=>e.tagName==='INPUT'&&e.type==='file'&&!/video/i.test(e.accept||''))){try{i.files=dt.files;i.dispatchEvent(new Event('change',{bubbles:true}));i.dispatchEvent(new Event('input',{bubbles:true}));inputs++}catch(e){}}return{drops,inputs}})(" +
           JSON.stringify(buf.toString("base64")) +
           "," +
           JSON.stringify(mime) +
@@ -168,9 +215,14 @@ async function dropToutiaoCover(
       inputs: number;
     };
     await rt.sleep(2500);
+    const appliedWords = JSON.stringify(
+      getKeywords("toutiao", "coverAppliedWords"),
+    );
     const applied = await wc
       .executeJavaScript(
-        "/裁剪完成|完成后无法继续编辑|更换封面|重新上传封面/.test(document.body?.innerText||'')",
+        "(()=>{const kw=" +
+          appliedWords +
+          ";const t=document.body?.innerText||'';return kw.some(w=>t.includes(w))})()",
       )
       .catch(() => false);
     await rt.log(

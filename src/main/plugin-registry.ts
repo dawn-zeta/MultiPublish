@@ -4,10 +4,19 @@ import path from "node:path";
 import { builtinPlatformIds } from "../shared/platforms";
 import type { PlatformDefinition } from "../shared/platforms";
 import {
+  clearKeywordOverrides,
+  setKeywordOverrides,
+} from "./keywords.ts";
+import {
   hasCustomLoginConfig,
-  parsePluginConfig,
+  parsePluginText,
   type PlatformPluginConfig,
 } from "./plugin-config";
+import { getBuiltinPluginPreset } from "./builtin-plugin-presets.ts";
+import {
+  installBuiltinPresetPlugins,
+  installPresetPlugins,
+} from "./plugin-presets.ts";
 import {
   getBuiltinPlugin,
   builtinPluginList,
@@ -29,6 +38,8 @@ export interface PluginInfo {
   name: string;
   version?: string;
   author?: string;
+  schemaVersion: 1 | 2;
+  engine?: string;
 }
 
 export interface BuiltinPluginInfo {
@@ -39,6 +50,8 @@ export interface BuiltinPluginInfo {
   file?: string;
   version?: string;
   author?: string;
+  schemaVersion?: 1 | 2;
+  engine?: string;
 }
 
 export interface PluginSnapshot {
@@ -94,9 +107,9 @@ function toDefinition(plugin: PlatformPluginConfig): PlatformDefinition {
 }
 
 /**
- * 内置平台的覆盖规则：元数据始终覆盖；publish.steps 非空时改用 JSON 配方
- * 接管发布；publish.steps 为空时沿用内置发布引擎，仅校验相关字段按差异覆盖
- * 内置默认值（导出 JSON 即当前生效配置）。
+ * 内置平台配置覆盖规则：元数据始终覆盖；v2 清单同时同步能力声明；publish.steps
+ * 非空时改用插件运行引擎接管发布，空 steps 则沿用内置发布引擎，仅按差异覆盖
+ * 验真相关参数（导出 JSON 即当前生效配置）。
  */
 function applyBuiltinOverride(
   base: BuiltinPlatformPlugin,
@@ -114,6 +127,13 @@ function applyBuiltinOverride(
     ...base.capabilities,
     declareOriginal: override.declareOriginal === true,
   };
+  if (override.manifestV2) {
+    const manifestCapabilities = override.manifestV2.capabilities;
+    capabilities.schedule = manifestCapabilities.schedule;
+    capabilities.declareOriginal = manifestCapabilities.declareOriginal;
+    capabilities.verifyOriginalDeclaration =
+      manifestCapabilities.verifyOriginal || undefined;
+  }
   const verify = override.publish.verify ?? {};
   const defaultVerifyUrl =
     base.capabilities.verifyManagerUrl?.(base.meta.homeUrl) ?? "";
@@ -130,30 +150,13 @@ function applyBuiltinOverride(
   return { ...base, meta, capabilities };
 }
 
-/** 生成内置平台的默认覆盖配置（与当前内置实现等价的 JSON） */
+/** 生成内置平台的默认 v2 基础清单对象（空 publish.steps 沿用内置发布引擎） */
 export function builtinDefaultConfigObject(
   id: string,
 ): Record<string, unknown> | undefined {
-  const base = getBuiltinPlugin(id);
-  if (!base) return undefined;
-  const verify: Record<string, unknown> = {};
-  const verifyUrl = base.capabilities.verifyManagerUrl?.(base.meta.homeUrl);
-  if (verifyUrl) verify.url = verifyUrl;
-  if (base.capabilities.verifyTitleTrimLength !== undefined)
-    verify.titleTrimLength = base.capabilities.verifyTitleTrimLength;
-  const publish: Record<string, unknown> = { steps: [] };
-  if (Object.keys(verify).length) publish.verify = verify;
-  const config: Record<string, unknown> = {
-    id: base.meta.id,
-    name: base.meta.name,
-    color: base.meta.color,
-    homeUrl: base.meta.homeUrl,
-    publishUrl: base.meta.publishUrl,
-    contentTypes: ["video"],
-  };
-  if (base.capabilities.declareOriginal) config.declareOriginal = true;
-  config.publish = publish;
-  return config;
+  const preset = getBuiltinPluginPreset(id);
+  if (!preset) return undefined;
+  return JSON.parse(JSON.stringify(preset)) as Record<string, unknown>;
 }
 
 function builtinDefaultText(id: string): string | undefined {
@@ -176,17 +179,19 @@ async function readPlugins(): Promise<void> {
   }
   entries.sort();
   for (const file of entries) {
-    let raw: unknown;
+    let parsed: ReturnType<typeof parsePluginText>;
     try {
-      raw = JSON.parse(stripBom(await fs.readFile(path.join(dir, file), "utf8")));
+      parsed = parsePluginText(
+        await fs.readFile(path.join(dir, file), "utf8"),
+        builtinPlatformIds,
+      );
     } catch (error) {
       state.errors.push({
         file,
-        error: "JSON 解析失败：" + errorMessage(error),
+        error: "读取插件文件失败：" + errorMessage(error),
       });
       continue;
     }
-    const parsed = parsePluginConfig(raw, builtinPlatformIds);
     if (!parsed.ok) {
       state.errors.push({ file, error: parsed.error });
       continue;
@@ -200,6 +205,10 @@ async function readPlugins(): Promise<void> {
     }
     state.configs.set(parsed.plugin.id, parsed.plugin);
     state.files.set(parsed.plugin.id, file);
+  }
+  clearKeywordOverrides();
+  for (const [id, config] of state.configs) {
+    if (builtinPlatformIds.has(id)) setKeywordOverrides(id, config.keywords);
   }
   const builtinDefinitions = builtinPluginList.map((base) => {
     const override = state.configs.get(base.meta.id);
@@ -279,22 +288,8 @@ async function uniqueFileName(dir: string, name: string): Promise<string> {
   return candidate;
 }
 
-function validatePluginText(
-  text: string,
-):
-  | { ok: true; plugin: PlatformPluginConfig; cleaned: string }
-  | { ok: false; error: string; cleaned: string } {
-  const cleaned = stripBom(String(text ?? "")).trim();
-  if (!cleaned) return { ok: false, error: "JSON 内容为空", cleaned };
-  let raw: unknown;
-  try {
-    raw = JSON.parse(cleaned);
-  } catch (error) {
-    return { ok: false, error: "JSON 解析失败：" + errorMessage(error), cleaned };
-  }
-  const parsed = parsePluginConfig(raw, builtinPlatformIds);
-  if (!parsed.ok) return { ok: false, error: parsed.error, cleaned };
-  return { ok: true, plugin: parsed.plugin, cleaned };
+function validatePluginText(text: string) {
+  return parsePluginText(text, builtinPlatformIds);
 }
 
 function toPluginInfo(id: string, file: string): PluginInfo | undefined {
@@ -306,6 +301,8 @@ function toPluginInfo(id: string, file: string): PluginInfo | undefined {
     name: config.name,
     version: config.version,
     author: config.author,
+    schemaVersion: config.schemaVersion ?? 1,
+    engine: config.engine,
   };
 }
 
@@ -329,6 +326,8 @@ export function getPluginSnapshot(): PluginSnapshot {
       file,
       version: config?.version,
       author: config?.author,
+      schemaVersion: config?.schemaVersion,
+      engine: config?.engine,
     };
   });
   return {
@@ -342,6 +341,9 @@ export function getPluginSnapshot(): PluginSnapshot {
 
 export async function loadPlugins(): Promise<void> {
   if (state.loaded) return;
+  const dir = await ensurePluginDir();
+  await installPresetPlugins(dir);
+  await installBuiltinPresetPlugins(dir);
   await readPlugins();
 }
 
@@ -526,20 +528,32 @@ export async function resetBuiltinPlugin(
 ): Promise<PluginActionResult> {
   const base = getBuiltinPlugin(id);
   if (!base) return { ok: false, message: `恢复失败：未知的内置平台：${id}` };
-  const file = state.files.get(id);
-  if (!file)
-    return { ok: true, message: `内置平台「${base.meta.name}」当前未使用覆盖配置` };
+  const defaultText = builtinDefaultText(id);
+  if (!defaultText)
+    return { ok: false, message: `恢复失败：缺少内置平台默认配置：${id}` };
   const dir = await ensurePluginDir();
-  const full = resolvePluginFile(dir, file);
-  if (!full || !(await isFile(full)))
-    return { ok: false, message: `恢复失败：插件文件不存在：${file}` };
+  let targetName = state.files.get(id);
+  if (!targetName) {
+    const preferred = `${id}.json`;
+    targetName = (await isFile(path.join(dir, preferred)))
+      ? await uniqueFileName(dir, preferred)
+      : preferred;
+  }
+  const target = path.join(dir, targetName);
   try {
-    await fs.unlink(full);
+    await writeAtomic(target, defaultText);
   } catch (error) {
-    return { ok: false, message: "删除覆盖插件文件失败：" + errorMessage(error) };
+    return { ok: false, message: "写入默认配置失败：" + errorMessage(error) };
   }
   await readPlugins();
-  return { ok: true, message: `已恢复内置平台「${base.meta.name}」默认配置` };
+  if (state.files.get(id) === targetName)
+    return {
+      ok: true,
+      message: `已恢复内置平台「${base.meta.name}」默认配置：${targetName}`,
+    };
+  const error =
+    state.errors.find((item) => item.file === targetName)?.error ?? "未知错误";
+  return { ok: false, message: "恢复失败：" + error };
 }
 
 export function findPluginByFile(fileName: string): PluginInfo | undefined {
@@ -567,12 +581,15 @@ export function isConfigPlugin(id: string): boolean {
   return state.configs.has(id) && !builtinPlatformIds.has(id);
 }
 
-/** JSON 配方引擎接管发布用的配置（非内置配置插件，或内置平台覆盖且写了 steps） */
+/** 插件引擎接管发布用的配置（非内置配置插件，或内置平台写了非空 publish.steps） */
 export function getConfigPlugin(id: string): PlatformPluginConfig | undefined {
   const config = state.configs.get(id);
   if (!config) return undefined;
   if (builtinPlatformIds.has(id)) {
-    return config.publish.steps.length > 0 ? config : undefined;
+    const hasSteps = config.manifestV2
+      ? config.manifestV2.publish.steps.length > 0
+      : config.publish.steps.length > 0;
+    return hasSteps ? config : undefined;
   }
   return config;
 }

@@ -7,6 +7,7 @@ import type {
   PlatformRuntime,
 } from "./types.ts";
 import { formatScheduleTime } from "./utils.ts";
+import { getKeywords, getKeywordExactSource } from "../keywords.ts";
 
 function evaluateLogin(ctx: LoginContext): LoginDecision {
   return {
@@ -20,8 +21,11 @@ function evaluateLogin(ctx: LoginContext): LoginDecision {
 async function editorReady(wc: WebContents): Promise<boolean> {
   const url = wc.getURL();
   if (!/creator-micro\/content\/(publish|post\/video)/.test(url)) return false;
+  const titleHints = JSON.stringify(getKeywords("douyin", "titleHints"));
   const ready = await wc.executeJavaScript(
-    "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const title=[...document.querySelectorAll('input')].find(e=>visible(e)&&/标题|作品名称/.test(e.placeholder||''));const editor=[...document.querySelectorAll('[contenteditable=true]')].find(visible);return!!title&&!!editor})()",
+    "(()=>{const kw=" +
+      titleHints +
+      ";const visible=e=>!!e&&e.offsetParent!==null;const title=[...document.querySelectorAll('input')].find(e=>{const ph=e.placeholder||'';return visible(e)&&kw.some(w=>ph.includes(w))});const editor=[...document.querySelectorAll('[contenteditable=true]')].find(visible);return!!title&&!!editor})()",
   );
   return Boolean(ready);
 }
@@ -62,12 +66,20 @@ async function setDouyinSchedule(
 
   if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
   await wc.debugger.sendCommand("DOM.enable");
+  const scheduleLabelSrc = JSON.stringify(
+    getKeywordExactSource("douyin", "scheduleLabels"),
+  );
+  const timePlaceholders = JSON.stringify(
+    getKeywords("douyin", "scheduleTimePlaceholders"),
+  );
   // 1) 勾选"定时发布" label（重试等待控件渲染）
   let switched = false;
   for (let i = 0; i < 20 && !switched; i++) {
     switched = await wc
       .executeJavaScript(
-        "(()=>{const vis=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};const labels=[...document.querySelectorAll('label')].filter(vis).filter(e=>/^定时发布$/.test((e.textContent||'').trim()));const el=labels[labels.length-1];if(!el)return false;if(el.getAttribute('data-checked')==='true')return true;el.click();return el.getAttribute('data-checked')==='true'})()",
+        "(()=>{const re=new RegExp(" +
+          scheduleLabelSrc +
+          ");const vis=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};const labels=[...document.querySelectorAll('label')].filter(vis).filter(e=>re.test((e.textContent||'').trim()));const el=labels[labels.length-1];if(!el)return false;if(el.getAttribute('data-checked')==='true')return true;el.click();return el.getAttribute('data-checked')==='true'})()",
       )
       .catch(() => false);
     if (!switched) await rt.sleep(1000);
@@ -93,7 +105,7 @@ async function setDouyinSchedule(
       for (let k = 0; k < attrs.length; k += 2)
         map.set(attrs[k], attrs[k + 1] || "");
       return (
-        map.get("placeholder") === "日期和时间" ||
+        timePlaceholders.includes(map.get("placeholder") || "") ||
         map.get("format") === "yyyy-MM-dd HH:mm"
       );
     });
@@ -157,7 +169,9 @@ async function setDouyinSchedule(
     // 强重试：JS 全选 + 删除，再 insertText（最多 3 次）
     for (let retry = 0; retry < 3 && (!state.checked || state.value !== text); retry++) {
       await wc.executeJavaScript(
-        "(()=>{const t=[...document.querySelectorAll('input')].find(e=>e.getAttribute('placeholder')==='日期和时间'||e.getAttribute('format')==='yyyy-MM-dd HH:mm');if(!t)return;const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;setter?.call(t,'');t.dispatchEvent(new Event('input',{bubbles:true}));t.focus();t.select()})()",
+        "(()=>{const phs=" +
+          timePlaceholders +
+          ";const t=[...document.querySelectorAll('input')].find(e=>phs.includes(e.getAttribute('placeholder')||'')||e.getAttribute('format')==='yyyy-MM-dd HH:mm');if(!t)return;const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;setter?.call(t,'');t.dispatchEvent(new Event('input',{bubbles:true}));t.focus();t.select()})()",
       ).catch(() => undefined);
       await wc.debugger.sendCommand("Input.insertText", { text });
       await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
@@ -179,9 +193,19 @@ async function setDouyinSchedule(
 }
 
 async function readDouyinSchedule(wc: WebContents) {
+  const scheduleLabelSrc = JSON.stringify(
+    getKeywordExactSource("douyin", "scheduleLabels"),
+  );
+  const timePlaceholders = JSON.stringify(
+    getKeywords("douyin", "scheduleTimePlaceholders"),
+  );
   return (await wc
     .executeJavaScript(
-      "(()=>{const inputs=[...document.querySelectorAll('input')];const t=inputs.find(e=>e.getAttribute('placeholder')==='日期和时间'||e.getAttribute('format')==='yyyy-MM-dd HH:mm');const l=[...document.querySelectorAll('label')].find(e=>/^定时发布$/.test((e.textContent||'').trim()));return{value:t?.value||'',checked:l?.getAttribute('data-checked')==='true'}})()",
+      "(()=>{const re=new RegExp(" +
+        scheduleLabelSrc +
+        ");const phs=" +
+        timePlaceholders +
+        ";const inputs=[...document.querySelectorAll('input')];const t=inputs.find(e=>phs.includes(e.getAttribute('placeholder')||'')||e.getAttribute('format')==='yyyy-MM-dd HH:mm');const l=[...document.querySelectorAll('label')].find(e=>re.test((e.textContent||'').trim()));return{value:t?.value||'',checked:l?.getAttribute('data-checked')==='true'}})()",
     )
     .catch(() => ({ value: "", checked: false }))) as { value: string; checked: boolean };
 }

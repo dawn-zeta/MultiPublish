@@ -7,6 +7,12 @@ import type {
   PlatformRuntime,
 } from "./types.ts";
 import { formatScheduleTime } from "./utils.ts";
+import { getKeywords } from "../keywords.ts";
+import {
+  parseUploadProgressSample,
+  PublishUploadTracker,
+  type PublishReadyWaitOptions,
+} from "../publish-upload-watchdog.ts";
 
 // 小红书创作平台按访问地域分为国内站与海外站：
 // 国内用户停留在 creator.xiaohongshu.com，海外用户会被平台自动跳转到 creator.rednote.com。
@@ -35,8 +41,13 @@ function evaluateLogin(ctx: LoginContext): LoginDecision {
 }
 
 async function editorReady(wc: WebContents): Promise<boolean> {
+  const titlePlaceholders = JSON.stringify(
+    getKeywords("xiaohongshu", "xhsTitlePlaceholders"),
+  );
   const ready = await wc.executeJavaScript(
-    "!!document.querySelector('input[placeholder*=标题],input[placeholder*=填写标题],input.upload-input')",
+    "(()=>{const kw=" +
+      titlePlaceholders +
+      ";return [...document.querySelectorAll('input')].some(e=>e.classList.contains('upload-input')||kw.some(w=>(e.getAttribute('placeholder')||'').includes(w)))})()",
   );
   return Boolean(ready);
 }
@@ -45,12 +56,23 @@ async function waitForXhsPublishReady(
   wc: WebContents,
   timeout: number,
   rt: PlatformRuntime,
+  options?: PublishReadyWaitOptions,
 ) {
   if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
   await wc.debugger.sendCommand("Page.enable");
   await wc.debugger.sendCommand("DOM.enable");
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < timeout) {
+  const publishButtons = getKeywords("xiaohongshu", "publishButtons");
+  const tracker =
+    options?.tracker ??
+    new PublishUploadTracker({
+      platform: "xiaohongshu",
+      baseTimeoutMs: timeout,
+      fileSizeBytes: options?.fileSizeBytes,
+      hardDeadline: options?.hardDeadline,
+    });
+  const progressTextScript =
+    "(()=>{const roots=[document];const parts=[];for(let i=0;i<roots.length;i++){const root=roots[i];for(const e of root.querySelectorAll('*')){if(e.shadowRoot)roots.push(e.shadowRoot)}parts.push(root===document?(root.body?.innerText||''):(root.textContent||''))}return parts.join(' ').slice(-20000)})()";
+  while (Date.now() < tracker.currentDeadline()) {
     const flattened = await wc.debugger.sendCommand(
       "DOM.getFlattenedDocument",
       { depth: -1, pierce: true },
@@ -66,7 +88,8 @@ async function waitForXhsPublishReady(
     const byId = new Map(nodes.map((node) => [node.nodeId, node]));
     for (const textNode of nodes.filter(
       (node) =>
-        node.nodeName === "#text" && (node.nodeValue || "").trim() === "发布",
+        node.nodeName === "#text" &&
+        publishButtons.includes((node.nodeValue || "").trim()),
     )) {
       let current: typeof textNode | undefined = textNode;
       while (current && current.nodeName !== "BUTTON" && current.parentId)
@@ -83,8 +106,32 @@ async function waitForXhsPublishReady(
           return true;
       }
     }
+    const pageText = await wc
+      .executeJavaScript(progressTextScript)
+      .catch(() => "");
+    const watch = tracker.observe(parseUploadProgressSample(String(pageText)));
+    if (watch.notice) await options?.onNotice?.("uploading", watch.notice);
+    if (!watch.keepWaiting) {
+      await rt.log(
+        "xiaohongshu-upload-watchdog-stop " +
+          JSON.stringify({
+            reason: watch.reason,
+            detail: tracker.failureDetail(),
+          }),
+      );
+      return false;
+    }
     await rt.sleep(2000);
   }
+  const finalWatch = tracker.observe({});
+  if (finalWatch.notice) await options?.onNotice?.("uploading", finalWatch.notice);
+  await rt.log(
+    "xiaohongshu-upload-watchdog-stop " +
+      JSON.stringify({
+        reason: finalWatch.reason,
+        detail: tracker.failureDetail(),
+      }),
+  );
   return false;
 }
 
@@ -186,8 +233,8 @@ export function createXiaohongshuPlugin(
     },
     evaluateLogin,
     editorReady,
-    waitForPublishReady: (wc, timeout) =>
-      waitForXhsPublishReady(wc, timeout, rt),
+    waitForPublishReady: (wc, timeout, options) =>
+      waitForXhsPublishReady(wc, timeout, rt, options),
     setSchedule: (wc, scheduledAt) => setXhsSchedule(wc, scheduledAt, rt),
   };
 }

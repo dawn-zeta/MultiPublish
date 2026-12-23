@@ -7,7 +7,8 @@ import {
   type PluginLoginConfig,
   type PluginStep,
   type PluginVerifyConfig,
-} from "./plugin-config";
+} from "./plugin-config.ts";
+import { COMMON_KEYWORDS } from "../shared/keywords.ts";
 
 export type PluginProgress = (
   status: TaskStatus,
@@ -27,14 +28,7 @@ const DEFAULT_LOGIN_SELECTORS = [
   "img[alt*=qrcode i]",
   "img[src*=qrcode i]",
 ];
-const DEFAULT_LOGIN_TEXT_PATTERNS = [
-  "扫码登录",
-  "手机号登录",
-  "验证码登录",
-  "QQ登录",
-  "微信登录",
-  "APP扫一扫登录",
-];
+const DEFAULT_LOGIN_TEXT_PATTERNS = [...COMMON_KEYWORDS.loginTextWords];
 const DEFAULT_NAME_SELECTORS = [
   "[class*=user-name]",
   "[class*=username]",
@@ -50,9 +44,9 @@ const DEFAULT_LOGGED_OUT_PATH_PATTERN = "^/(login|passport|signin|auth)(/|$)";
  * 文案匹配与 React 兼容的输入赋值。每个 executeJavaScript 都是独立
  * IIFE，因此统一用这段前导代码拼接。
  */
-const DOM_HELPERS = `const mpVisible=(e)=>{if(!e||typeof e.getClientRects!=='function'||e.getClientRects().length===0)return false;const s=getComputedStyle(e);return s.visibility!=='hidden'&&s.display!=='none'};const mpAll=(root)=>{const out=[];const walk=(r)=>{let list=[];try{list=r.querySelectorAll('*')}catch(_){}for(const el of list){out.push(el);if(el.shadowRoot)walk(el.shadowRoot)}};walk(root);return out};const mpQuery=(root,selector)=>{const out=[];const walk=(r)=>{try{out.push(...r.querySelectorAll(selector))}catch(_){}let list=[];try{list=r.querySelectorAll('*')}catch(_){}for(const el of list){if(el.shadowRoot)walk(el.shadowRoot)}};walk(root);return out};const mpEnabled=(e)=>!e.disabled&&e.getAttribute?.('aria-disabled')!=='true'&&getComputedStyle(e).pointerEvents!=='none';const mpText=(e)=>(e.innerText||e.textContent||'').trim();`;
+export const DOM_HELPERS = `const mpVisible=(e)=>{if(!e||typeof e.getClientRects!=='function'||e.getClientRects().length===0)return false;const s=getComputedStyle(e);return s.visibility!=='hidden'&&s.display!=='none'};const mpAll=(root)=>{const out=[];const walk=(r)=>{let list=[];try{list=r.querySelectorAll('*')}catch(_){}for(const el of list){out.push(el);if(el.shadowRoot)walk(el.shadowRoot)}};walk(root);return out};const mpQuery=(root,selector)=>{const out=[];const walk=(r)=>{try{out.push(...r.querySelectorAll(selector))}catch(_){}let list=[];try{list=r.querySelectorAll('*')}catch(_){}for(const el of list){if(el.shadowRoot)walk(el.shadowRoot)}};walk(root);return out};const mpEnabled=(e)=>!e.disabled&&e.getAttribute?.('aria-disabled')!=='true'&&getComputedStyle(e).pointerEvents!=='none';const mpText=(e)=>(e.innerText||e.textContent||'').trim();`;
 
-function allFrames(wc: WebContents): WebFrameMain[] {
+export function allFrames(wc: WebContents): WebFrameMain[] {
   try {
     return [wc.mainFrame, ...wc.mainFrame.framesInSubtree];
   } catch {
@@ -60,7 +54,7 @@ function allFrames(wc: WebContents): WebFrameMain[] {
   }
 }
 
-async function readFrameTexts(wc: WebContents): Promise<string> {
+export async function readFrameTexts(wc: WebContents): Promise<string> {
   const frames = allFrames(wc);
   const texts = await Promise.all(
     frames.map((frame) =>
@@ -75,7 +69,7 @@ async function readFrameTexts(wc: WebContents): Promise<string> {
   return texts.join("\n");
 }
 
-async function cdpCommand(
+export async function cdpCommand(
   wc: WebContents,
   method: string,
   params: Record<string, unknown> = {},
@@ -99,7 +93,7 @@ async function cdpCommand(
   }
 }
 
-const normalizeText = (value: string) =>
+export const normalizeText = (value: string) =>
   value
     .normalize("NFKC")
     .toLowerCase()
@@ -200,7 +194,7 @@ export async function evaluatePluginLogin(
   return { loggedIn, pending, name: result.name };
 }
 
-interface FillLocateOptions {
+export interface FillLocateOptions {
   selector?: string;
   placeholder?: string;
   label?: string;
@@ -209,7 +203,7 @@ interface FillLocateOptions {
 
 const FILL_TARGET_JS = `const matchTarget=(el,target)=>{if(!target)return true;if(target==='input')return el.tagName==='INPUT';if(target==='textarea')return el.tagName==='TEXTAREA';if(target==='contenteditable')return !!el.isContentEditable||el.getAttribute('contenteditable')==='true'||el.getAttribute('contenteditable')==='';return true};`;
 
-async function fillFieldInFrames(
+export async function fillFieldInFrames(
   wc: WebContents,
   options: FillLocateOptions,
   value: string,
@@ -240,7 +234,7 @@ async function fillFieldInFrames(
   return { found: false };
 }
 
-interface ClickLocateOptions {
+export interface ClickLocateOptions {
   selector?: string;
   text?: string;
   exact?: boolean;
@@ -249,7 +243,7 @@ interface ClickLocateOptions {
 
 const LOCATE_CLICK_JS = `((cfg)=>{${DOM_HELPERS}let root=document;if(cfg.within){const scope=mpQuery(document,cfg.within).find(mpVisible);if(!scope)return null;root=scope}const center=(el)=>{el.scrollIntoView({block:'center',inline:'center'});const rect=el.getBoundingClientRect();return{x:Math.round(rect.left+rect.width/2),y:Math.round(rect.top+rect.height/2),label:mpText(el).slice(0,40)}};if(cfg.selector){const els=mpQuery(root,cfg.selector).filter(e=>mpVisible(e)&&mpEnabled(e));if(!els.length)return null;els.sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height});return center(els[0])}if(cfg.text){const target=(cfg.text||'').trim();const nodes=mpAll(root).filter(e=>{if(e===document.body||e===document.documentElement||!mpVisible(e)||!mpEnabled(e))return false;const tag=e.tagName;if(tag==='SCRIPT'||tag==='STYLE'||tag==='HTML'||tag==='BODY')return false;if(e.children.length>6&&e.querySelector&&mpText(e).length>target.length*4)return false;return true});const exact=nodes.filter(e=>mpText(e)===target);const contains=nodes.filter(e=>mpText(e).includes(target));const prefer=(list)=>{if(!list.length)return null;const score=(e)=>{const tag=e.tagName.toLowerCase();const role=(e.getAttribute('role')||'').toLowerCase();let s=0;if(tag==='button'||tag==='a'||tag==='label'||role==='button')s-=1000;if(e.children.length===0)s-=100;const r=e.getBoundingClientRect();s+=r.width*r.height;return s};return list.slice().sort((a,b)=>score(a)-score(b))[0]};const chosen=prefer(exact)||(cfg.exact?null:prefer(contains));if(!chosen)return null;return center(chosen)}return null})`;
 
-async function locateClickPoint(
+export async function locateClickPoint(
   wc: WebContents,
   options: ClickLocateOptions,
 ): Promise<{ x: number; y: number; label: string } | null> {
@@ -289,7 +283,7 @@ async function clickInSubFrames(
   return false;
 }
 
-async function clickTarget(
+export async function clickTarget(
   wc: WebContents,
   options: ClickLocateOptions,
 ): Promise<{ clicked: boolean; label?: string }> {
@@ -340,7 +334,7 @@ async function clickTarget(
   return { clicked: false };
 }
 
-async function clickCheckbox(
+export async function clickCheckbox(
   wc: WebContents,
   options: { selector?: string; text?: string },
 ): Promise<boolean> {
@@ -357,20 +351,22 @@ async function clickCheckbox(
   return false;
 }
 
-async function findElementState(
+export async function findElementState(
   wc: WebContents,
   options: {
     selector?: string;
     text?: string;
     exact?: boolean;
+    visible?: boolean;
   },
 ): Promise<boolean> {
   const payload = JSON.stringify({
     selector: options.selector ?? "",
     text: options.text ?? "",
     exact: options.exact === true,
+    visible: options.visible !== false,
   });
-  const script = `((cfg)=>{${DOM_HELPERS}if(cfg.selector){if(mpQuery(document,cfg.selector).some(mpVisible))return true}if(cfg.text){const target=(cfg.text||'').trim();const hit=mpAll(document).find(e=>{if(e===document.body||e===document.documentElement||!mpVisible(e))return false;const value=mpText(e);return cfg.exact?value===target:value.includes(target)});if(hit)return true}return false})(${payload})`;
+  const script = `((cfg)=>{${DOM_HELPERS}const mustVisible=cfg.visible!==false;if(cfg.selector){if(mpQuery(document,cfg.selector).some(e=>mustVisible?mpVisible(e):true))return true}if(cfg.text){const target=(cfg.text||'').trim();const hit=mpAll(document).find(e=>{if(e===document.body||e===document.documentElement)return false;if(mustVisible&&!mpVisible(e))return false;const value=mpText(e);return cfg.exact?value===target:value.includes(target)});if(hit)return true}return false})(${payload})`;
   for (const frame of allFrames(wc)) {
     if (frame.isDestroyed?.()) continue;
     const found = await frame.executeJavaScript(script).catch(() => false);
@@ -379,7 +375,7 @@ async function findElementState(
   return false;
 }
 
-async function uploadFiles(
+export async function uploadFiles(
   wc: WebContents,
   options: {
     selector?: string;
@@ -389,6 +385,7 @@ async function uploadFiles(
   files: string[],
   timeout: number,
   log: PluginLog,
+  onPoll?: () => Promise<void>,
 ): Promise<boolean> {
   const token = "mp-" + Date.now() + "-" + Math.random().toString(36).slice(2);
   const payload = JSON.stringify({
@@ -401,6 +398,7 @@ async function uploadFiles(
   const start = Date.now();
   let marked = false;
   while (Date.now() - start < timeout) {
+    if (onPoll) await onPoll();
     for (const frame of allFrames(wc)) {
       if (frame.isDestroyed?.()) continue;
       marked = Boolean(
@@ -458,7 +456,7 @@ async function uploadFiles(
   }
 }
 
-async function pollUntil<T>(
+export async function pollUntil<T>(
   timeout: number,
   interval: number,
   check: () => Promise<T | undefined>,
@@ -542,7 +540,7 @@ async function verifyPublishedTitle(
   return { ok: false, url: lastUrl, reason: "timeout" };
 }
 
-async function resolveUploadFiles(
+export async function resolveUploadFiles(
   draft: PublishDraft,
   role: "video" | "images" | "cover",
 ): Promise<{ files?: string[]; error?: string }> {

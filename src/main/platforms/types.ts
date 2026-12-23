@@ -1,5 +1,6 @@
 import type { WebContents } from "electron";
 import type { PlatformDefinition } from "../../shared/platforms.ts";
+import type { PublishReadyWaitOptions } from "../publish-upload-watchdog.ts";
 
 export interface PlatformRuntime {
   sleep(ms: number): Promise<void>;
@@ -101,6 +102,7 @@ export interface BuiltinPlatformPlugin {
   waitForPublishReady?: (
     wc: WebContents,
     timeout: number,
+    options?: PublishReadyWaitOptions,
   ) => Promise<boolean>;
   setSchedule?: (
     wc: WebContents,

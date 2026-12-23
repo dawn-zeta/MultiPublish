@@ -5,14 +5,16 @@ import type {
   LoginDecision,
   PlatformRuntime,
 } from "./types.ts";
+import { getKeywords } from "../keywords.ts";
 
 function evaluateLogin(ctx: LoginContext): LoginDecision {
+  const loginWords = getKeywords("qqmedia", "qqLoginWords");
   return {
     loggedIn:
       ctx.host === "om.qq.com" &&
       !ctx.base.visibleLogin &&
       !ctx.base.loginText &&
-      /内容管理|发布|数据/.test(ctx.base.text),
+      loginWords.some((word) => ctx.base.text.includes(word)),
   };
 }
 

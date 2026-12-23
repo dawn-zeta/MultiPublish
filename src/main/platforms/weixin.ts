@@ -6,6 +6,7 @@ import type {
   LoginDecision,
   PlatformRuntime,
 } from "./types.ts";
+import { getKeywords } from "../keywords.ts";
 
 export const redactWeixinDiagnostic = (value: unknown, limit = 16000) =>
 String(value ?? "")
@@ -44,10 +45,10 @@ try {
 
 function evaluateLogin(ctx: LoginContext): LoginDecision {
   const workspaceRoute = /^\/platform(?:\/|$)/.test(ctx.pathname);
-  const workspaceText =
-    /发表视频|内容管理|数据概览|动态管理|视频号助手|创作管理|数据中心/.test(
-      ctx.base.text,
-    );
+  const workspaceWords = getKeywords("weixin", "workspaceTextWords");
+  const workspaceText = workspaceWords.some((word) =>
+    ctx.base.text.includes(word),
+  );
   return {
     loggedIn:
       ctx.host === "channels.weixin.qq.com" &&
@@ -65,8 +66,21 @@ function createWeixinEditorReady(rt: PlatformRuntime) {
   ): Promise<boolean> => {
     const uploadFailure = ctx.uploadFailure;
     if (uploadFailure) throw new Error(uploadFailure);
+    const loginWords = JSON.stringify(getKeywords("weixin", "loginTextWords"));
+    const editorWords = JSON.stringify(
+      getKeywords("weixin", "editorReadyWords"),
+    );
+    const uploadErrorWords = JSON.stringify(
+      getKeywords("weixin", "uploadErrorWords"),
+    );
     const ready = await wc.executeJavaScript(
-      "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const nodes=all(document);const fields=nodes.filter(e=>visible(e)&&(e.matches?.('input,textarea,[contenteditable=true]')||e.getAttribute?.('contenteditable')==='true'));const text=(document.body?.innerText||'')+' '+nodes.map(e=>(e.textContent||'').trim()).join(' ');const login=/扫码登录|手机号登录|验证码登录|APP扫一扫登录/.test(text);const editor=/视频描述|作品描述|发表视频|声明原创|原创声明|封面|发布设置|添加话题/.test(text);const uploadError=/上传失败|上传出错|视频格式不支持|文件损坏/.test(text);return{ok:/channels\\.weixin\\.qq\\.com\\/platform/.test(location.href)&&!login&&!uploadError&&fields.length>0&&editor,url:location.href,fields:fields.length,editor,uploadError,login,text:text.slice(-1800)}})()",
+      "(()=>{const loginKw=" +
+        loginWords +
+        ";const editorKw=" +
+        editorWords +
+        ";const uploadErrKw=" +
+        uploadErrorWords +
+        ";const visible=e=>!!e&&e.offsetParent!==null;const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const nodes=all(document);const fields=nodes.filter(e=>visible(e)&&(e.matches?.('input,textarea,[contenteditable=true]')||e.getAttribute?.('contenteditable')==='true'));const text=(document.body?.innerText||'')+' '+nodes.map(e=>(e.textContent||'').trim()).join(' ');const login=loginKw.some(w=>text.includes(w));const editor=editorKw.some(w=>text.includes(w));const uploadError=uploadErrKw.some(w=>text.includes(w));return{ok:/channels\\.weixin\\.qq\\.com\\/platform/.test(location.href)&&!login&&!uploadError&&fields.length>0&&editor,url:location.href,fields:fields.length,editor,uploadError,login,text:text.slice(-1800)}})()",
     );
     void rt.log(
       "weixin-editor-check url=" +

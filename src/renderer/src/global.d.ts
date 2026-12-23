@@ -3,10 +3,13 @@ import type {
   AppData,
   BrowserBounds,
   ContentType,
+  PluginUpdateCheckResult,
+  PluginUpdateRunResult,
   PublishDraft,
   UpdateCheckResult,
 } from "../../shared/types";
 import type { PlatformDefinition } from "../../shared/platforms";
+import type { PageVersionReport } from "../../shared/page-versions";
 declare global {
   interface PluginErrorInfo {
     file: string;
@@ -18,6 +21,8 @@ declare global {
     name: string;
     version?: string;
     author?: string;
+    schemaVersion: 1 | 2;
+    engine?: string;
   }
   interface BuiltinPluginInfo {
     id: string;
@@ -27,6 +32,8 @@ declare global {
     file?: string;
     version?: string;
     author?: string;
+    schemaVersion?: 1 | 2;
+    engine?: string;
   }
   interface PluginActionResult {
     ok: boolean;
@@ -49,6 +56,11 @@ declare global {
         source: "primary" | "backup" | "temporary" | "empty";
         warning?: string;
       }>;
+      getPageVersions(): Promise<PageVersionReport>;
+      checkPageVersions(): Promise<PageVersionReport>;
+      onPageVersionsUpdated(
+        callback: (report: PageVersionReport) => void,
+      ): () => void;
       getPlugins(): Promise<PluginSnapshot>;
       reloadPlugins(): Promise<PluginSnapshot>;
       openPluginDir(): Promise<void>;
@@ -68,6 +80,8 @@ declare global {
       saveBuiltinPlugin(id: string, text: string): Promise<PluginActionResult>;
       resetBuiltinPlugin(id: string): Promise<PluginActionResult>;
       exportBuiltinPlugin(id: string): Promise<PluginActionResult>;
+      checkPluginUpdates(): Promise<PluginUpdateCheckResult>;
+      updateRemotePlugins(ids?: string[]): Promise<PluginUpdateRunResult>;
       checkUpdate(): Promise<UpdateCheckResult>;
       openUpdateUrl(url: string): Promise<void>;
       addAccount(x: AccountInput): Promise<AppData>;

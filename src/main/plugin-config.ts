@@ -1,5 +1,10 @@
 import type { ContentType, PublishDraft } from "../shared/types";
 import { builtinPlatformIds } from "../shared/platforms.ts";
+import { parseKeywordOverride } from "../shared/keywords.ts";
+import {
+  parsePluginManifestV2,
+  type PluginManifestV2,
+} from "./plugin-schema.ts";
 
 /** 插件 id 规则：小写字母开头，只允许小写字母、数字、- 和 _ */
 export const PLUGIN_ID_PATTERN = /^[a-z][a-z0-9_-]{1,39}$/;
@@ -109,11 +114,23 @@ export interface PlatformPluginConfig {
   declareOriginal?: boolean;
   login?: PluginLoginConfig;
   publish: PluginPublishRecipe;
+  /** 内置平台页面匹配关键词覆盖（键为固定分组，值替换整组默认词） */
+  keywords?: Record<string, string[]>;
+  /** 1（省略时默认）为旧版配方，2 为带执行阶段/条件/门禁/验真配方的 v2 清单 */
+  schemaVersion?: 1 | 2;
+  /** v2 插件声明的内核版本范围 */
+  engine?: string;
+  /** v2 原始清单，存在时由 v2 运行时执行 */
+  manifestV2?: PluginManifestV2;
 }
 
 export type ParsePluginResult =
   | { ok: true; plugin: PlatformPluginConfig }
   | { ok: false; error: string };
+
+export type ParsePluginTextResult =
+  | { ok: true; plugin: PlatformPluginConfig; cleaned: string }
+  | { ok: false; error: string; cleaned: string };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -342,6 +359,13 @@ const parseVerify = (value: unknown): PluginVerifyConfig | string => {
   };
 };
 
+const parseKeywords = (
+  value: unknown,
+  isBuiltin: boolean,
+  platformId: string,
+): Record<string, string[]> | string | undefined =>
+  parseKeywordOverride(value, isBuiltin, platformId);
+
 const parseTimeouts = (value: unknown): PluginTimeouts | string => {
   if (value === undefined) return {};
   if (!isRecord(value)) return "publish.timeouts 必须是对象";
@@ -402,6 +426,8 @@ export function parsePluginConfig(
       return { ok: false, error: "contentTypes 只能包含 video 和/或 image_text" };
     contentTypes = raw.contentTypes as ContentType[];
   }
+  const keywords = parseKeywords(raw.keywords, isBuiltin, raw.id);
+  if (typeof keywords === "string") return { ok: false, error: keywords };
   const login = parseLogin(raw.login);
   if (typeof login === "string") return { ok: false, error: login };
   let publishRaw: unknown = raw.publish;
@@ -446,8 +472,98 @@ export function parsePluginConfig(
         verify,
         timeouts,
       },
+      keywords,
     },
   };
+}
+
+/** 把校验通过的 v2 清单适配为注册表/登录判定可直接使用的统一配置 */
+export function pluginConfigFromManifestV2(
+  manifest: PluginManifestV2,
+): PlatformPluginConfig {
+  const verify = manifest.publish.verify;
+  return {
+    id: manifest.id,
+    name: manifest.name,
+    color: manifest.color,
+    homeUrl: manifest.homeUrl,
+    publishUrl: manifest.publishUrl,
+    version: manifest.version,
+    author: manifest.author,
+    contentTypes: [...manifest.contentTypes],
+    declareOriginal: manifest.capabilities.declareOriginal || undefined,
+    login: { ...manifest.login },
+    publish: {
+      steps: [],
+      verify: verify
+        ? {
+            url: verify.url,
+            inputSelector: verify.inputSelector,
+            inputPlaceholder: verify.inputPlaceholder,
+            buttonSelector: verify.buttonSelector,
+            buttonText: verify.buttonText,
+            timeout: verify.timeoutMs,
+            interval: verify.intervalMs,
+            titleTrimLength: verify.titleTrimLength,
+          }
+        : undefined,
+      timeouts: { ...manifest.publish.timeouts },
+    },
+    schemaVersion: 2,
+    engine: manifest.engine,
+    manifestV2: manifest,
+    keywords: manifest.keywords
+      ? Object.fromEntries(
+          Object.entries(manifest.keywords).map(([key, words]) => [
+            key,
+            [...words],
+          ]),
+        )
+      : undefined,
+  };
+}
+
+/**
+ * 解析插件 JSON 文本：schemaVersion 为 2 时按严格 v2 清单校验，否则按 v1 配置校验。
+ * 内置平台允许使用 v2 格式（可空 publish.steps 与 keywords，空 steps 沿用内置发布引擎）。
+ */
+export function parsePluginText(
+  text: string,
+  builtinIds: Set<string> = builtinPlatformIds,
+): ParsePluginTextResult {
+  const cleaned = String(text ?? "").replace(/^\uFEFF/, "").trim();
+  if (!cleaned) return { ok: false, error: "JSON 内容为空", cleaned };
+  let raw: unknown;
+  try {
+    raw = JSON.parse(cleaned);
+  } catch (error) {
+    return {
+      ok: false,
+      error: "JSON 解析失败：" + (error instanceof Error ? error.message : String(error)),
+      cleaned,
+    };
+  }
+  if (isRecord(raw)) {
+    if (raw.schemaVersion === 2) {
+      const parsed = parsePluginManifestV2(raw, { builtinIds });
+      if (!parsed.ok) return { ok: false, error: parsed.error, cleaned };
+      return {
+        ok: true,
+        plugin: pluginConfigFromManifestV2(parsed.plugin),
+        cleaned,
+      };
+    }
+    if (raw.schemaVersion !== undefined && raw.schemaVersion !== 1) {
+      return {
+        ok: false,
+        error: `不支持的 schemaVersion：${JSON.stringify(raw.schemaVersion)}（仅支持 2，v1 插件请省略该字段）`,
+        cleaned,
+      };
+    }
+  }
+  const parsed = parsePluginConfig(raw, builtinIds);
+  if (!parsed.ok) return { ok: false, error: parsed.error, cleaned };
+  return { ok: true, plugin: parsed.plugin, cleaned };
 }
 
 /** 把模板中的 {{title}}、{{description}}、{{topics}} 替换为草稿内容 */

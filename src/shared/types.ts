@@ -91,3 +91,53 @@ export interface UpdateCheckFailure {
   checkedAt: string;
 }
 export type UpdateCheckResult = UpdateCheckSuccess | UpdateCheckFailure;
+
+export type PluginUpdateSkipReason =
+  | "not-installed"
+  | "engine"
+  | "modified"
+  | "untracked"
+  | "missing-file";
+
+export interface PluginUpdateCheckItem {
+  id: string;
+  name: string;
+  status: "update" | "up-to-date" | "skipped";
+  skipReason?: PluginUpdateSkipReason;
+  skipMessage?: string;
+  installedFile?: string;
+  installedVersion?: string;
+  latestVersion: string;
+  engine: string;
+  notes?: string;
+}
+
+export interface PluginUpdateCheckResult {
+  ok: boolean;
+  tag?: string;
+  releaseUrl?: string;
+  publishedAt?: string;
+  checkedAt: string;
+  currentEngineVersion: string;
+  items: PluginUpdateCheckItem[];
+  updates: number;
+  message: string;
+  error?: string;
+}
+
+export interface PluginUpdateItemResult {
+  id: string;
+  ok: boolean;
+  status: "updated" | "failed" | "skipped";
+  message: string;
+  fromVersion?: string;
+  toVersion?: string;
+}
+
+export interface PluginUpdateRunResult {
+  ok: boolean;
+  tag?: string;
+  checkedAt: string;
+  message: string;
+  items: PluginUpdateItemResult[];
+}

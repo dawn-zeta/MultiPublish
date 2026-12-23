@@ -7,11 +7,25 @@ import type {
   PlatformRuntime,
 } from "./types.ts";
 import { formatScheduleTime } from "./utils.ts";
+import {
+  getKeywords,
+  getKeywordExactSource,
+} from "../keywords.ts";
 
 async function evaluateLogin(ctx: LoginContext): Promise<LoginDecision> {
+  const invalidSrc = JSON.stringify(
+    getKeywordExactSource("kuaishou", "loginInvalidNames"),
+  );
+  const excludedWords = JSON.stringify(
+    getKeywords("kuaishou", "loginNameExcludedWords"),
+  );
   const stableKuaishouName = (await ctx.wc
     .executeJavaScript(
-      "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const invalid=/^(首页|内容管理|互动管理|数据中心|发布作品|创作服务|其他服务|快手|登录|注册|设置|消息|数据|作品|管理)$/;const selectors=['header [class*=name]','header [class*=nickname]','header [class*=user]','aside [class*=name]','[class*=user-info] [class*=name]','[class*=userInfo] [class*=name]','[data-testid*=user]','[data-testid*=nickname]'];for(const selector of selectors){for(const node of document.querySelectorAll(selector)){if(!visible(node))continue;const value=(node.textContent||'').trim().replace(/\\s+/g,' ');if(value.length>1&&value.length<30&&!invalid.test(value)&&!/[|｜]/.test(value)&&!/(发布|内容|数据|作品|管理|设置|登录|平台)/.test(value))return value}}return ''})()",
+      "(()=>{const invalid=new RegExp(" +
+        invalidSrc +
+        ");const excluded=" +
+        excludedWords +
+        ";const visible=e=>!!e&&e.offsetParent!==null;const selectors=['header [class*=name]','header [class*=nickname]','header [class*=user]','aside [class*=name]','[class*=user-info] [class*=name]','[class*=userInfo] [class*=name]','[data-testid*=user]','[data-testid*=nickname]'];for(const selector of selectors){for(const node of document.querySelectorAll(selector)){if(!visible(node))continue;const value=(node.textContent||'').trim().replace(/\\s+/g,' ');if(value.length>1&&value.length<30&&!invalid.test(value)&&!/[|｜]/.test(value)&&!excluded.some(w=>value.includes(w)))return value}}return ''})()",
     )
     .catch(() => "")) as string;
   return {
@@ -21,8 +35,11 @@ async function evaluateLogin(ctx: LoginContext): Promise<LoginDecision> {
 }
 
 async function editorReady(wc: WebContents): Promise<boolean> {
+  const readyWords = JSON.stringify(getKeywords("kuaishou", "editorReadyWords"));
   const ready = await wc.executeJavaScript(
-    "(()=>{const text=document.body?.innerText||'';return /描述|封面设置|发布设置/.test(text)&&!!document.querySelector('[contenteditable=true],textarea,input')})()",
+    "(()=>{const words=" +
+      readyWords +
+      ";const text=document.body?.innerText||'';return words.some(w=>text.includes(w))&&!!document.querySelector('[contenteditable=true],textarea,input')})()",
   );
   return Boolean(ready);
 }
@@ -38,12 +55,18 @@ async function setKuaishouSchedule(
   const text = formatScheduleTime(scheduledAt);
   if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
   await wc.debugger.sendCommand("DOM.enable");
+  const scheduleLabels = JSON.stringify(getKeywords("kuaishou", "scheduleLabels"));
+  const timePlaceholders = JSON.stringify(
+    getKeywords("kuaishou", "scheduleTimePlaceholders"),
+  );
   // 1) 点"定时发布" radio（轮询等待）
   let switched = false;
   for (let i = 0; i < 20 && !switched; i++) {
     switched = await wc
       .executeJavaScript(
-        "(()=>{const ls=[...document.querySelectorAll('label.ant-radio-wrapper')].filter(e=>/^定时发布/.test((e.textContent||'').trim()));const el=ls[ls.length-1];if(!el)return false;const input=el.querySelector('input');if(input?.checked)return true;el.click();return !!el.querySelector('input')?.checked})()",
+        "(()=>{const kw=" +
+          scheduleLabels +
+          ";const ls=[...document.querySelectorAll('label.ant-radio-wrapper')].filter(e=>{const t=(e.textContent||'').trim();return kw.some(w=>t.startsWith(w))});const el=ls[ls.length-1];if(!el)return false;const input=el.querySelector('input');if(input?.checked)return true;el.click();return !!el.querySelector('input')?.checked})()",
       )
       .catch(() => false);
     if (!switched) await rt.sleep(1000);
@@ -58,7 +81,9 @@ async function setKuaishouSchedule(
   for (let i = 0; i < 40 && !focused; i++) {
     const box = await wc
       .executeJavaScript(
-        "(()=>{const el=[...document.querySelectorAll('input')].find(e=>e.getAttribute('placeholder')==='选择日期时间');if(!el)return null;el.scrollIntoView({block:'center'});const r=el.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)}})()",
+        "(()=>{const phs=" +
+          timePlaceholders +
+          ";const el=[...document.querySelectorAll('input')].find(e=>phs.includes(e.getAttribute('placeholder')||''));if(!el)return null;el.scrollIntoView({block:'center'});const r=el.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)}})()",
       )
       .catch(() => null);
     if (box) {
@@ -75,7 +100,9 @@ async function setKuaishouSchedule(
       await rt.sleep(500);
       focused = await wc
         .executeJavaScript(
-          "(()=>{const el=[...document.querySelectorAll('input')].find(e=>e.getAttribute('placeholder')==='选择日期时间');if(!el||el.hasAttribute('readonly'))return false;el.focus();el.select?.();return document.activeElement===el})()",
+          "(()=>{const phs=" +
+            timePlaceholders +
+            ";const el=[...document.querySelectorAll('input')].find(e=>phs.includes(e.getAttribute('placeholder')||''));if(!el||el.hasAttribute('readonly'))return false;el.focus();el.select?.();return document.activeElement===el})()",
         )
         .catch(() => false);
     }
@@ -103,7 +130,7 @@ async function setKuaishouSchedule(
     // 2026-11-24 事故：回读只查非空 → 平台保存了打开开关时的默认值
     // （当前+1h），与目标不符。强重试直到完全一致。
     for (let retry = 0; retry < 3 && (!state.checked || state.value !== text); retry++) {
-      const hit = await wc.executeJavaScript("(()=>{const e=[...document.querySelectorAll('input')].find(x=>x.getAttribute('placeholder')==='选择日期时间');if(!e)return false;const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;setter?.call(e,'');e.dispatchEvent(new Event('input',{bubbles:true}));e.focus();e.select?.();return true})()").catch(() => false);
+      const hit = await wc.executeJavaScript("(()=>{const phs=" + timePlaceholders + ";const e=[...document.querySelectorAll('input')].find(x=>phs.includes(x.getAttribute('placeholder')||''));if(!e)return false;const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;setter?.call(e,'');e.dispatchEvent(new Event('input',{bubbles:true}));e.focus();e.select?.();return true})()").catch(() => false);
       if (!hit) break;
       await wc.debugger.sendCommand("Input.insertText", { text });
       await wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
@@ -125,9 +152,17 @@ async function setKuaishouSchedule(
 }
 
 async function readKuaishouSchedule(wc: WebContents) {
+  const scheduleLabels = JSON.stringify(getKeywords("kuaishou", "scheduleLabels"));
+  const timePlaceholders = JSON.stringify(
+    getKeywords("kuaishou", "scheduleTimePlaceholders"),
+  );
   return (await wc
     .executeJavaScript(
-      "(()=>{const el=[...document.querySelectorAll('input')].find(e=>e.getAttribute('placeholder')==='选择日期时间');const l=[...document.querySelectorAll('label.ant-radio-wrapper')].find(e=>/^定时发布/.test((e.textContent||'').trim()));return{value:el?.value||'',checked:!!l?.querySelector('input')?.checked}})()",
+      "(()=>{const kw=" +
+        scheduleLabels +
+        ";const phs=" +
+        timePlaceholders +
+        ";const el=[...document.querySelectorAll('input')].find(e=>phs.includes(e.getAttribute('placeholder')||''));const l=[...document.querySelectorAll('label.ant-radio-wrapper')].find(e=>{const t=(e.textContent||'').trim();return kw.some(w=>t.startsWith(w))});return{value:el?.value||'',checked:!!l?.querySelector('input')?.checked}})()",
     )
     .catch(() => ({ value: "", checked: false }))) as { value: string; checked: boolean };
 }

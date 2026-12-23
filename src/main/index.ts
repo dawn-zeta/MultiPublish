@@ -2,20 +2,20 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, net, shell, WebContentsView 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { promises as fs, createReadStream } from "node:fs";
+import type { Readable } from "node:stream";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import ffmpegStatic from "ffmpeg-static";
 import { resolveFfmpegBinary } from "./ffmpeg";
 import { JsonStore } from "./store";
-import {
-  parseReleaseFeed,
-  parseReleasePayload,
-  UPDATE_API_URL,
-  UPDATE_FEED_URL,
-} from "./update-checker";
 import { BrowserManager, chromeUserAgent } from "./browser-manager";
+import { getKeywords, getKeywordSource } from "./keywords.ts";
 import { attachWindowDiagnostics } from "./runtime-guard";
+import {
+  checkPageVersions,
+  getPageVersionReport,
+} from "./page-version-watch";
 import {
   ensurePluginDir,
   findPluginByFile,
@@ -33,18 +33,54 @@ import {
   updatePlugin,
   type PluginActionResult,
 } from "./plugin-registry";
-import type {
-  AccountInput,
-  BrowserBounds,
-  PublishDraft,
-  PublishTask,
-  UpdateCheckSuccess,
-} from "../shared/types";
+import {
+  createAppService,
+  type AppService,
+  type BrowserHost,
+  type FetchLike,
+  type PluginFacade,
+} from "./app-service.ts";
+import {
+  ProtocolBridgeServer,
+  readBridgeInfo,
+  runBridgeForwarder,
+  type BridgeInfo,
+} from "./protocols/bridge.ts";
+import { attachNdjsonStream } from "./protocols/ndjson.ts";
+import type { RpcTransport } from "./protocols/rpc.ts";
+import {
+  createProtocolConnection,
+  createProtocolPeer,
+  parseProtocolArg,
+  type ProtocolHostOptions,
+  type ProtocolKind,
+} from "./protocol-host.ts";
+import { registerIpc } from "./ipc-handlers.ts";
+import type { PublishDraft } from "../shared/types";
 const dir = path.dirname(fileURLToPath(import.meta.url));
 if (process.env.MULTIPUBLISH_USER_DATA_DIR)
   app.setPath("userData", process.env.MULTIPUBLISH_USER_DATA_DIR);
+const protocolKind = parseProtocolArg(process.argv);
+const protocolLog = (message: string) => {
+  process.stderr.write(`[multipublish] ${message}\n`);
+};
+if (protocolKind) {
+  // 协议模式下 stdout 只能输出协议帧，所有日志改写到 stderr
+  const toStderr = (...args: unknown[]) => {
+    process.stderr.write(
+      args
+        .map((arg) => (typeof arg === "string" ? arg : String(arg)))
+        .join(" ") + "\n",
+    );
+  };
+  console.log = toStderr;
+  console.info = toStderr;
+  console.debug = toStderr;
+}
 let win: BrowserWindow | null = null;
 let browsers: BrowserManager | null = null;
+let appService: AppService | undefined;
+let bridgeServer: ProtocolBridgeServer | null = null;
 let quittingAfterSessionFlush = false;
 const store = new JsonStore();
 const execFileAsync = promisify(execFile);
@@ -374,7 +410,9 @@ async function runInspectSelfTest() {
     await new Promise((resolve) => setTimeout(resolve, 7000));
     if (account.platform === "xiaohongshu") {
       await wc.executeJavaScript(
-        "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const nodes=[...document.querySelectorAll('a,button,[role=button],div,span')].filter(e=>visible(e)&&(e.textContent||'').trim()==='笔记管理');nodes.sort((a,b)=>(a.getBoundingClientRect().width*a.getBoundingClientRect().height)-(b.getBoundingClientRect().width*b.getBoundingClientRect().height));const label=nodes[0];if(!label)return false;(label.closest('a,button,[role=button]')||label).click();return true})()",
+        "(()=>{const entries=" +
+          JSON.stringify(getKeywords("xiaohongshu", "verifyNotesEntries")) +
+          ";const visible=e=>!!e&&e.offsetParent!==null;const nodes=[...document.querySelectorAll('a,button,[role=button],div,span')].filter(e=>visible(e)&&entries.includes((e.textContent||'').trim()));nodes.sort((a,b)=>(a.getBoundingClientRect().width*a.getBoundingClientRect().height)-(b.getBoundingClientRect().width*b.getBoundingClientRect().height));const label=nodes[0];if(!label)return false;(label.closest('a,button,[role=button]')||label).click();return true})()",
       );
       await new Promise((resolve) => setTimeout(resolve, 7000));
     }
@@ -385,15 +423,18 @@ async function runInspectSelfTest() {
       "inspect-" + account.platform + "-" + Date.now() + ".png",
     );
     await fs.writeFile(screenshotPath, (await wc.capturePage()).toPNG());
-    const snapshot = await wc.executeJavaScript(
-      "(()=>{const text=(document.body?.innerText||'').slice(0,30000);return{url:location.href,title:document.title,text,login:/扫码登录|手机号登录|验证码登录|短信登录|密码登录|立即登录/.test(text)||location.pathname.includes('/login')||location.pathname.includes('/auth')}})()",
+    const inspectLoginRe = JSON.stringify(
+      getKeywordSource(account.platform, "verifyLoginWords"),
     );
+    const inspectSnapshotScript =
+      "(()=>{const text=(document.body?.innerText||'').slice(0,30000);return{url:location.href,title:document.title,text,login:new RegExp(" +
+      inspectLoginRe +
+      ").test(text)||location.pathname.includes('/login')||location.pathname.includes('/auth')}})()";
+    const snapshot = await wc.executeJavaScript(inspectSnapshotScript);
     const frameSnapshots = (await Promise.all(
       wc.mainFrame.framesInSubtree.map((frame) =>
         frame
-          .executeJavaScript(
-            "(()=>{const text=(document.body?.innerText||'').slice(0,30000);return{url:location.href,text,login:/扫码登录|手机号登录|验证码登录|短信登录|密码登录|立即登录/.test(text)||location.pathname.includes('/login')||location.pathname.includes('/auth')}})()",
-          )
+          .executeJavaScript(inspectSnapshotScript)
           .catch(() => ({ url: "", text: "", login: false })),
       ),
     )) as Array<{ url: string; text: string; login: boolean }>;
@@ -523,7 +564,11 @@ async function runBilibiliDeclarationProbe() {
           )
           .catch(() => false)) as boolean) || resumed;
       ready = (await wc
-        .executeJavaScript("/创作声明/.test(document.body?.innerText||'')")
+        .executeJavaScript(
+          "(()=>{const words=" +
+            JSON.stringify(getKeywords("bilibili", "declarationFieldHints")) +
+            ";const t=document.body?.innerText||'';return words.some(w=>t.includes(w))})()",
+        )
         .catch(() => false)) as boolean;
       if (ready) break;
       await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -533,7 +578,9 @@ async function runBilibiliDeclarationProbe() {
       .catch(() => "")) as string;
     const declarationDom = await wc
       .executeJavaScript(
-        "(()=>{const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const i=all(document).find(e=>e.tagName==='INPUT'&&/创作声明/.test(e.placeholder||''));if(!i)return{found:false,inputs:all(document).filter(e=>e.tagName==='INPUT').map(e=>({p:e.placeholder||'',v:e.value||''})).slice(0,30)};let p=i;for(let k=0;k<4&&p.parentElement;k++)p=p.parentElement;return{found:true,input:i.outerHTML.slice(0,800),area:p.outerHTML.slice(0,5000),text:(p.innerText||'').slice(0,800)}})()",
+        "(()=>{const words=" +
+          JSON.stringify(getKeywords("bilibili", "declarationFieldHints")) +
+          ";const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const i=all(document).find(e=>e.tagName==='INPUT'&&words.some(w=>(e.placeholder||'').includes(w)));if(!i)return{found:false,inputs:all(document).filter(e=>e.tagName==='INPUT').map(e=>({p:e.placeholder||'',v:e.value||''})).slice(0,30)};let p=i;for(let k=0;k<4&&p.parentElement;k++)p=p.parentElement;return{found:true,input:i.outerHTML.slice(0,800),area:p.outerHTML.slice(0,5000),text:(p.innerText||'').slice(0,800)}})()",
       )
       .catch((error) => String(error));
     const outcome = await manager.selectBilibiliDeclaration(wc);
@@ -608,12 +655,13 @@ async function runViewRaceSelfTest() {
   }
   return true;
 }
-async function createWindow() {
+async function createWindow(show = true) {
   win = new BrowserWindow({
     width: 1500,
     height: 920,
     minWidth: 1100,
     minHeight: 720,
+    show,
     backgroundColor: "#f4f7fb",
     title: "多平台发布助手",
     autoHideMenuBar: true,
@@ -626,16 +674,8 @@ async function createWindow() {
   });
   attachWindowDiagnostics(win);
   browsers = new BrowserManager(win, async (id, update) => {
-    let changed = false;
-    await store.update((d) => {
-      const account = d.accounts.find((x) => x.id === id);
-      if (!account) return;
-      changed = Object.entries(update).some(
-        ([key, value]) => account[key as keyof typeof account] !== value,
-      );
-      if (changed) Object.assign(account, update);
-    });
-    if (changed) win?.webContents.send("data:changed");
+    if (!appService) return;
+    await appService.updateAccount(id, update);
   });
   if (process.env.ELECTRON_RENDERER_URL)
     await win.loadURL(process.env.ELECTRON_RENDERER_URL);
@@ -650,524 +690,238 @@ async function createWindow() {
     win = null;
   });
 }
-function ipc() {
-  /**
-   * 执行单个发布任务：带 45 分钟硬超时。超时后强制中止自动化窗口并把
-   * 任务标记为失败（可重试），避免任务永远停在"等待自动发布"
-   * （2026-10-26 抖音任务卡死实证：CDP 调用在页面未就绪时永不返回）。
-   */
-  const runTask = async (task: PublishTask, draft: PublishDraft) => {
-    const account = store
-      .get()
-      .accounts.find((x) => x.id === task.accountId);
-    if (!account) return;
-    const progress = async (status: any, message: string) => {
-      await store.update((d) => {
-        const current = d.tasks.find((x) => x.id === task.id);
-        if (current)
-          Object.assign(current, {
-            status,
-            message,
-            updatedAt: new Date().toISOString(),
-          });
-      });
-      win?.webContents.send("data:changed");
-    };
-    try {
-      const result = await Promise.race([
-        browsers!.autoPublish(account, draft, progress),
-        new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), 45 * 60 * 1000),
-        ),
-      ]);
-      if (!result) {
-        await browsers!.abortPublish(account.id);
-        await progress(
-          "failed",
-          "发布超时（45 分钟未返回结果），已终止自动化窗口，可点“重新发布”重试",
-        );
-        return;
-      }
-      await progress(result.status, result.message);
-    } catch (error) {
-      await progress(
-        "failed",
-        "自动发布任务异常：" +
-          (error instanceof Error ? error.message : String(error)),
-      );
-    }
-  };
-  ipcMain.handle("data:get", () => store.get());
-  ipcMain.handle("app:version", () => app.getVersion());
-  ipcMain.handle("app:checkUpdate", async () => {
-    const currentVersion = app.getVersion();
-    const checkedAt = new Date().toISOString();
-    const feedUrl = process.env.MULTIPUBLISH_UPDATE_FEED_URL || UPDATE_FEED_URL;
-    const apiUrl = process.env.MULTIPUBLISH_UPDATE_API_URL || UPDATE_API_URL;
-    const userAgent = "MultiPublish/" + currentVersion;
-    const fetchWithTimeout = async (
-      url: string,
-      init: RequestInit,
-      timeoutMs = 15000,
-    ) => {
-      let timer: NodeJS.Timeout | undefined;
-      const request = net.fetch(url, init);
-      // 超时先返回时避免底层请求的拒绝变成未处理异常
-      request.catch(() => undefined);
-      return Promise.race([
-        request,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () =>
-              reject(
-                new Error(
-                  `检查更新超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络后重试`,
-                ),
-              ),
-            timeoutMs,
-          );
-        }),
-      ]).finally(() => {
-        if (timer) clearTimeout(timer);
-      });
-    };
-    try {
-      let result: UpdateCheckSuccess | undefined;
-      try {
-        const response = await fetchWithTimeout(feedUrl, {
-          headers: {
-            Accept: "application/atom+xml, application/xml;q=0.9, */*;q=0.8",
-            "User-Agent": userAgent,
-          },
-        });
-        if (!response.ok) {
-          throw new Error(
-            response.status === 404
-              ? "仓库还没有发布任何 Release"
-              : `GitHub 返回状态码 ${response.status}，请稍后重试`,
-          );
-        }
-        result = parseReleaseFeed(await response.text(), currentVersion);
-      } catch (feedError) {
-        // 订阅源失败时回退到 REST API（未认证接口有每小时 60 次限流）
-        try {
-          const response = await fetchWithTimeout(apiUrl, {
-            headers: {
-              Accept: "application/vnd.github+json",
-              "User-Agent": userAgent,
-            },
-          });
-          if (!response.ok) {
-            throw new Error(
-              response.status === 403
-                ? "GitHub 接口访问受限（403，未认证接口限流），请稍后重试"
-                : response.status === 404
-                  ? "仓库还没有发布任何 Release"
-                  : `GitHub 返回状态码 ${response.status}，请稍后重试`,
-            );
-          }
-          result = parseReleasePayload(await response.json(), currentVersion);
-        } catch (apiError) {
-          throw feedError instanceof Error ? feedError : apiError;
-        }
-      }
-      if (result.hasUpdate && result.downloadUrl) {
-        try {
-          const head = await fetchWithTimeout(
-            result.downloadUrl,
-            { method: "HEAD", headers: { "User-Agent": userAgent } },
-            8000,
-          );
-          const length = Number(head.headers.get("content-length") || 0);
-          if (head.ok && Number.isFinite(length) && length > 0) {
-            result = { ...result, downloadSize: Math.round(length) };
-          }
-        } catch {
-          // 拿不到安装包大小时省略展示，不影响更新提示
-        }
-      }
-      return result;
-    } catch (error) {
-      let message = error instanceof Error ? error.message : String(error);
-      if (/ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_TIMED_OUT|ERR_INTERNET_DISCONNECTED|ERR_PROXY/i.test(message))
-        message = "无法连接 GitHub（" + message + "），请检查网络后重试";
-      return {
-        ok: false as const,
-        currentVersion,
-        error: message,
-        checkedAt,
-      };
-    }
-  });
-  ipcMain.handle("app:openUpdateUrl", async (_e, rawUrl: string) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(String(rawUrl));
-    } catch {
-      throw new Error("更新地址无效");
-    }
-    if (
-      parsed.protocol !== "https:" ||
-      !(parsed.hostname === "github.com" || parsed.hostname.endsWith(".github.com"))
-    )
-      throw new Error("只允许打开 GitHub 的发布页地址");
-    await shell.openExternal(parsed.toString());
-  });
-  ipcMain.handle("data:recovery", () => store.getRecovery());
-  ipcMain.handle("plugins:list", () => getPluginSnapshot());
-  ipcMain.handle("plugins:reload", () => reloadPlugins());
-  ipcMain.handle("plugins:open-dir", async () => {
-    const dir = await ensurePluginDir();
-    const error = await shell.openPath(dir);
-    if (error) throw new Error("打开插件目录失败：" + error);
-  });
-  ipcMain.handle("plugins:import-file", async (): Promise<PluginActionResult> => {
-    if (!win) return { ok: false, message: "导入失败：窗口不可用" };
-    const result = await dialog.showOpenDialog(win, {
-      title: "导入插件配置",
-      properties: ["openFile"],
-      filters: [{ name: "插件配置 (JSON)", extensions: ["json"] }],
-    });
-    const filePath = result.filePaths[0];
-    if (result.canceled || !filePath)
-      return { ok: false, cancelled: true, message: "已取消导入" };
-    let text: string;
-    try {
-      text = await fs.readFile(filePath, "utf8");
-    } catch (error) {
-      return { ok: false, message: "读取文件失败：" + errorMessage(error) };
-    }
-    return importPluginText(text, path.basename(filePath));
-  });
-  ipcMain.handle(
-    "plugins:import-text",
-    (_e, text: string, fileNameHint?: string) =>
-      importPluginText(
-        String(text ?? ""),
-        typeof fileNameHint === "string" ? fileNameHint : undefined,
-      ),
-  );
-  ipcMain.handle("plugins:read-text", async (_e, fileName: string) => {
-    const text = await readPluginText(String(fileName ?? ""));
-    return text === undefined ? null : text;
-  });
-  ipcMain.handle("plugins:update", (_e, fileName: string, text: string) =>
-    updatePlugin(String(fileName ?? ""), String(text ?? "")),
-  );
-  ipcMain.handle("plugins:remove", (_e, fileName: string) =>
-    removePlugin(String(fileName ?? "")),
-  );
-  ipcMain.handle(
-    "plugins:export",
-    async (_e, fileName: string): Promise<PluginActionResult> => {
-      const name = String(fileName ?? "");
-      const text = await readPluginText(name);
-      if (text === undefined)
-        return { ok: false, message: "导出失败：读取插件文件失败" };
-      if (!win) return { ok: false, message: "导出失败：窗口不可用" };
-      let defaultDir: string;
-      try {
-        defaultDir = app.getPath("documents");
-      } catch {
-        defaultDir = getPluginDir();
-      }
-      const result = await dialog.showSaveDialog(win, {
-        title: "导出插件配置",
-        defaultPath: path.join(defaultDir, name),
-        filters: [{ name: "插件配置 (JSON)", extensions: ["json"] }],
-      });
-      if (result.canceled || !result.filePath)
-        return { ok: false, cancelled: true, message: "已取消导出" };
-      try {
-        await fs.writeFile(result.filePath, text, "utf8");
-      } catch (error) {
-        return {
-          ok: false,
-          message: "导出失败：无法写入所选位置：" + errorMessage(error),
-        };
-      }
-      const info = findPluginByFile(name);
-      return {
-        ok: true,
-        message: `已导出插件「${info?.name ?? name}」：${path.basename(result.filePath)}`,
-      };
-    },
-  );
-  ipcMain.handle(
-    "plugins:read-builtin-text",
-    async (_e, id: string): Promise<string | null> => {
-      const text = await readBuiltinPluginText(String(id ?? ""));
-      return text === undefined ? null : text;
-    },
-  );
-  ipcMain.handle(
-    "plugins:save-builtin",
-    (_e, id: string, text: string): Promise<PluginActionResult> =>
-      saveBuiltinPluginText(String(id ?? ""), String(text ?? "")),
-  );
-  ipcMain.handle(
-    "plugins:reset-builtin",
-    (_e, id: string): Promise<PluginActionResult> =>
-      resetBuiltinPlugin(String(id ?? "")),
-  );
-  ipcMain.handle(
-    "plugins:export-builtin",
-    async (_e, id: string): Promise<PluginActionResult> => {
-      const builtinId = String(id ?? "");
-      const text = await readBuiltinPluginText(builtinId);
-      if (text === undefined)
-        return { ok: false, message: "导出失败：未知的内置平台" };
-      const snapshot = getPluginSnapshot();
-      const info = snapshot.builtins.find((item) => item.id === builtinId);
-      if (!info) return { ok: false, message: "导出失败：未知的内置平台" };
-      if (!win) return { ok: false, message: "导出失败：窗口不可用" };
-      let defaultDir: string;
-      try {
-        defaultDir = app.getPath("documents");
-      } catch {
-        defaultDir = getPluginDir();
-      }
-      const result = await dialog.showSaveDialog(win, {
-        title: "导出内置平台配置",
-        defaultPath: path.join(defaultDir, `${builtinId}.json`),
-        filters: [{ name: "插件配置 (JSON)", extensions: ["json"] }],
-      });
-      if (result.canceled || !result.filePath)
-        return { ok: false, cancelled: true, message: "已取消导出" };
-      try {
-        await fs.writeFile(result.filePath, text, "utf8");
-      } catch (error) {
-        return {
-          ok: false,
-          message: "导出失败：无法写入所选位置：" + errorMessage(error),
-        };
-      }
-      return {
-        ok: true,
-        message: `已导出内置平台「${info.name}」：${path.basename(result.filePath)}`,
-      };
-    },
-  );
-  ipcMain.handle("browser:close", (_e, id: string) => browsers?.close(id));
-  ipcMain.handle("account:add", (_e, input: AccountInput) =>
-    store.update((d) => {
-      const definition = getPlatformDefinition(input.platform);
-      if (!definition)
-        throw new Error("未知平台或插件未安装：" + input.platform);
-      d.accounts.push({
-        id: randomUUID(),
-        platform: definition.id,
-        name: definition.name + "账号",
-        loginStatus: "checking",
-        createdAt: new Date().toISOString(),
-      });
-    }),
-  );
-  ipcMain.handle("account:remove", async (_e, id: string) => {
-    await browsers?.remove(id);
-    return store.update((d) => {
-      d.accounts = d.accounts.filter((x) => x.id !== id);
-      d.tasks = d.tasks.filter((x) => x.accountId !== id);
-      for (const type of ["video", "image_text"] as const) {
-        d.accountSelections[type] = (d.accountSelections[type] || []).filter(
-          (accountId) => accountId !== id,
-        );
-      }
-    });
-  });
-  ipcMain.handle(
-    "browser:show",
-    async (_e, id: string, target: "home" | "publish" = "home") => {
-      const a = store.get().accounts.find((x) => x.id === id);
-      if (!a) throw new Error("账号不存在");
-      await browsers?.show(a, target);
-    },
-  );
-  ipcMain.handle("browser:hide", () => browsers?.hide());
-  ipcMain.handle("browser:bounds", (_e, b: BrowserBounds) =>
-    browsers?.setBounds(b),
-  );
-  ipcMain.handle(
-    "browser:navigate",
-    (_e, a: "back" | "forward" | "reload" | "home", id: string) =>
-      browsers?.navigate(
-        a,
-        store.get().accounts.find((x) => x.id === id),
-      ),
-  );
-  ipcMain.handle("video:cover", async (_e, videoPath: string) => {
-    try {
-      return { ok: true, ...(await extractVideoCover(videoPath)) };
-    } catch (error) {
-      return {
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  });
-  ipcMain.handle(
-    "file:pick",
-    async (_e, kind: "video" | "images" | "cover") => {
-      if (!win) return [];
-      const r = await dialog.showOpenDialog(win, {
-        properties:
-          kind === "images" ? ["openFile", "multiSelections"] : ["openFile"],
-        filters:
-          kind === "video"
-            ? [{ name: "视频", extensions: ["mp4", "mov", "mkv", "webm"] }]
-            : [{ name: "图片", extensions: ["jpg", "jpeg", "png", "webp"] }],
-      });
-      return r.canceled ? [] : r.filePaths;
-    },
-  );
-  ipcMain.handle(
-    "publish:create",
-    async (_e, draft: Omit<PublishDraft, "id" | "createdAt">) => {
-      if (draft.type === "video" && draft.mediaPaths[0]) {
-        try {
-          draft.coverPath = (await extractVideoCover(draft.mediaPaths[0])).path;
-        } catch {
-          draft.coverPath = undefined;
-        }
-      }
-      const now = new Date().toISOString(),
-        created = { ...draft, id: randomUUID(), createdAt: now };
-      return store.update((d) => {
-        d.drafts.unshift(created);
-        for (const id of created.accountIds) {
-          const a = d.accounts.find((x) => x.id === id);
-          if (a)
-            d.tasks.unshift({
-              id: randomUUID(),
-              draftId: created.id,
-              accountId: id,
-              platform: a.platform,
-              title: created.title,
-              status: "pending",
-              message: created.scheduledAt
-                ? "已提交，等待平台定时发布：" + created.scheduledAt
-                : "等待自动发布",
-              createdAt: now,
-              updatedAt: now,
-            });
-        }
-      });
-    },
-  );
-  ipcMain.handle("publish:auto", async (_e, draftId: string) => {
-    const draft = store.get().drafts.find((x) => x.id === draftId);
-    if (!draft) throw new Error("发布内容不存在");
-    const tasks = store
-      .get()
-      .tasks.filter((x) => x.draftId === draftId && x.status !== "success");
-    // 2026-11-07 更正：一度改为串行，结果 5 平台排队、半小时才轮到
-    // 第 2 个（MNN 批次实证）。真正导致交互失效的是离屏不可见窗口，
-    // 已在 autoPublish 改为屏幕内可见。并发度恢复为 3，可用环境变量调整。
-    const requested = Number(
-      process.env.MULTIPUBLISH_PUBLISH_CONCURRENCY || "3",
-    );
-    const concurrency = Math.max(
-      1,
-      Math.min(Number.isFinite(requested) ? requested : 1, tasks.length),
-    );
-    let cursor = 0;
-    const worker = async () => {
-      while (true) {
-        const task = tasks[cursor++];
-        if (!task) return;
-        await runTask(task, draft);
-      }
-    };
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
-    return store.get();
-  });
-  ipcMain.handle("task:retry", async (_e, id: string) => {
-    const data = store.get(),
-      task = data.tasks.find((x) => x.id === id),
-      draft = data.drafts.find((x) => x.id === task?.draftId);
-    if (!task || !draft) throw new Error("任务或发布内容不存在");
-    await runTask(task, draft);
-    return store.get();
-  });
-  ipcMain.handle("task:open", async (_e, id: string) => {
-    const data = store.get(),
-      task = data.tasks.find((x) => x.id === id),
-      account = data.accounts.find((x) => x.id === task?.accountId);
-    if (!task || !account) throw new Error("任务或账号不存在");
-    await browsers?.show(account, "publish");
-    return store.update((d) => {
-      const t = d.tasks.find((x) => x.id === id);
-      if (t)
-        Object.assign(t, {
-          status: "manual_required",
-          message: "官方发布页已打开，请检查并完成发布",
-          updatedAt: new Date().toISOString(),
-        });
-    });
-  });
-  ipcMain.handle("task:complete", (_e, id: string) =>
-    store.update((d) => {
-      const t = d.tasks.find((x) => x.id === id);
-      if (t)
-        Object.assign(t, {
-          status: "success",
-          message: "发布成功",
-          updatedAt: new Date().toISOString(),
-        });
-    }),
-  );
-  ipcMain.handle("task:fail", (_e, id: string, reason: string) =>
-    store.update((d) => {
-      const t = d.tasks.find((x) => x.id === id);
-      if (t)
-        Object.assign(t, {
-          status: "failed",
-          message: reason || "发布失败，未填写原因",
-          updatedAt: new Date().toISOString(),
-        });
-    }),
-  );
-}
-const singleInstanceLock = app.requestSingleInstanceLock();
-if (!singleInstanceLock) app.quit();
-else
-  app.on("second-instance", () => {
-    if (win) {
+const browserHost: BrowserHost = {
+  show: async (account, target = "home") => {
+    if (win && !win.isDestroyed()) {
       if (win.isMinimized()) win.restore();
-      win.show();
+      if (!win.isVisible()) win.show();
       win.focus();
     }
-  });
-app.whenReady().then(async () => {
-  // macOS 必须保留标准菜单，否则输入框无法使用 Cmd+C / Cmd+V 等编辑快捷键
-  Menu.setApplicationMenu(
-    process.platform === "darwin"
-      ? Menu.buildFromTemplate([
-          { role: "appMenu" },
-          { role: "editMenu" },
-          { role: "windowMenu" },
-        ])
-      : null,
+    await browsers?.show(account, target);
+  },
+  hide: () => browsers?.hide(),
+  setBounds: (bounds) => browsers?.setBounds(bounds),
+  navigate: (action, account) => browsers?.navigate(action, account),
+  close: async (id) => {
+    await browsers?.close(id);
+  },
+  remove: async (id) => {
+    await browsers?.remove(id);
+  },
+  autoPublish: async (account, draft, progress) =>
+    browsers
+      ? await browsers.autoPublish(account, draft, progress)
+      : { status: "failed", message: "浏览器自动化不可用，无法执行发布任务" },
+  abortPublish: async (accountId) =>
+    browsers ? await browsers.abortPublish(accountId) : false,
+};
+
+const pluginFacade: PluginFacade = {
+  getSnapshot: () => getPluginSnapshot(),
+  reload: () => reloadPlugins(),
+  importText: (text, fileNameHint) => importPluginText(text, fileNameHint),
+  readText: (fileName) => readPluginText(fileName),
+  update: (fileName, text) => updatePlugin(fileName, text),
+  remove: (fileName) => removePlugin(fileName),
+  readBuiltinText: (id) => readBuiltinPluginText(id),
+  saveBuiltin: (id, text) => saveBuiltinPluginText(id, text),
+  resetBuiltin: (id) => resetBuiltinPlugin(id),
+  findPluginByFile: (fileName) => findPluginByFile(fileName),
+  getPlatformDefinition: (id) => getPlatformDefinition(id),
+  listPlatformDefinitions: () => getPluginSnapshot().platforms,
+};
+
+const netFetch: FetchLike = (url, init) =>
+  net.fetch(
+    url,
+    init
+      ? {
+          method: init.method,
+          headers: init.headers,
+          body: init.body,
+          signal: init.signal,
+        }
+      : undefined,
   );
-  await loadPlugins();
-  if (await runCoverSelfTest()) return;
-  const recovery = await store.load();
-  if (recovery.warning) console.warn(recovery.warning);
-  if (await runPublishSelfTest()) return;
-  if (await runMultiPublishSelfTest()) return;
-  if (await runInspectSelfTest()) return;
-  if (await runBilibiliDeclarationProbe()) return;
-  if (await runViewRaceSelfTest()) return;
-  ipc();
-  await createWindow();
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+
+function protocolHostOptions(service: AppService): ProtocolHostOptions {
+  return {
+    service,
+    version: app.getVersion(),
+    env: process.env,
+    fetchImpl: netFetch,
+    logger: protocolKind ? protocolLog : (message) => console.warn(message),
+  };
+}
+
+async function startBridge(service: AppService) {
+  try {
+    const server = new ProtocolBridgeServer({
+      userDataDir: app.getPath("userData"),
+      createConnection: (kind, transport) =>
+        createProtocolConnection(protocolHostOptions(service), kind, transport),
+      logger: (message) => console.warn(message),
+    });
+    await server.start();
+    bridgeServer = server;
+  } catch (error) {
+    console.warn("协议桥接服务启动失败：" + errorMessage(error));
+  }
+}
+
+// Windows 上 Electron 的 process.stdin 是空流（管道启动时立即 EOF），需直接读取 fd 0
+function protocolInputStream(): Readable {
+  return process.platform === "win32"
+    ? createReadStream("", { fd: 0, autoClose: false })
+    : process.stdin;
+}
+
+function startStdioProtocol(kind: ProtocolKind, service: AppService) {
+  const transport: RpcTransport = {
+    send(message) {
+      process.stdout.write(JSON.stringify(message) + "\n");
+    },
+  };
+  process.stdout.on("error", (error) => {
+    protocolLog("标准输出写入失败：" + errorMessage(error));
+    app.exit(0);
   });
-});
+  const input = protocolInputStream();
+  input.on("error", (error) => {
+    protocolLog("标准输入读取失败：" + errorMessage(error));
+    app.exit(1);
+  });
+  const peer = createProtocolPeer(protocolHostOptions(service), kind, transport);
+  attachNdjsonStream(peer, input, {
+    onInputEnd: () => {
+      protocolLog("标准输入已关闭，正在退出");
+      app.quit();
+    },
+  });
+}
+
+async function runForwarderForExistingInstance(
+  kind: ProtocolKind,
+): Promise<void> {
+  const userData = app.getPath("userData");
+  let bridgeInfo: BridgeInfo | undefined;
+  for (let attempt = 0; attempt < 40 && !bridgeInfo; attempt++) {
+    bridgeInfo = await readBridgeInfo(userData);
+    if (!bridgeInfo) await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  if (!bridgeInfo) {
+    throw new Error(
+      "未找到已运行实例的协议桥接信息，请确认 MultiPublish 已启动后重试",
+    );
+  }
+  await runBridgeForwarder({
+    kind,
+    bridge: bridgeInfo,
+    input: protocolInputStream(),
+    output: process.stdout,
+    logger: protocolLog,
+  });
+  app.exit(0);
+}
+
+const singleInstanceLock = app.requestSingleInstanceLock(
+  protocolKind ? { protocol: protocolKind } : undefined,
+);
+if (!singleInstanceLock) {
+  if (protocolKind) {
+    void runForwarderForExistingInstance(protocolKind).catch((error) => {
+      protocolLog("接入已运行的 MultiPublish 实例失败：" + errorMessage(error));
+      app.exit(1);
+    });
+  } else {
+    app.quit();
+  }
+} else {
+  app.on(
+    "second-instance",
+    (_event, _argv, _workingDirectory, additionalData) => {
+      const data = additionalData as { protocol?: unknown } | undefined;
+      if (data?.protocol === "mcp" || data?.protocol === "acp") return;
+      if (win) {
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+      }
+    },
+  );
+  app.whenReady().then(async () => {
+    // macOS 必须保留标准菜单，否则输入框无法使用 Cmd+C / Cmd+V 等编辑快捷键
+    Menu.setApplicationMenu(
+      process.platform === "darwin"
+        ? Menu.buildFromTemplate([
+            { role: "appMenu" },
+            { role: "editMenu" },
+            { role: "windowMenu" },
+          ])
+        : null,
+    );
+    await loadPlugins();
+    if (await runCoverSelfTest()) return;
+    const recovery = await store.load();
+    if (recovery.warning) console.warn(recovery.warning);
+    if (protocolKind) protocolLog(`以 ${protocolKind.toUpperCase()} 协议模式启动`);
+    if (await runPublishSelfTest()) return;
+    if (await runMultiPublishSelfTest()) return;
+    if (await runInspectSelfTest()) return;
+    if (await runBilibiliDeclarationProbe()) return;
+    if (await runViewRaceSelfTest()) return;
+    const service = createAppService({
+      store: {
+        get: () => store.get(),
+        update: (fn) => store.update(fn),
+        getRecovery: () => store.getRecovery(),
+      },
+      getBrowserHost: () => browserHost,
+      plugins: pluginFacade,
+      getVersion: () => app.getVersion(),
+      fetchImpl: netFetch,
+      userDataDir: app.getPath("userData"),
+      pluginDir: getPluginDir(),
+      getPageVersions: () => getPageVersionReport(),
+      checkPageVersions: () => checkPageVersions(),
+      extractVideoCover: (videoPath) => extractVideoCover(videoPath),
+      env: process.env,
+      logger: protocolKind ? protocolLog : (message) => console.warn(message),
+    });
+    appService = service;
+    service.onDataChanged(() => {
+      if (win && !win.isDestroyed()) win.webContents.send("data:changed");
+    });
+    registerIpc(service, { getWindow: () => win });
+    await createWindow(!protocolKind);
+    await startBridge(service);
+    if (protocolKind) startStdioProtocol(protocolKind, service);
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow(true);
+    });
+    if (!protocolKind) {
+      // 启动后后台抓取各平台官方页面版号并与适配基线比对，发现改版时提示界面
+      setTimeout(() => {
+        void checkPageVersions()
+          .then((report) => {
+            if (win && !win.isDestroyed())
+              win.webContents.send("page-versions:updated", report);
+          })
+          .catch((error) =>
+            console.warn("页面版本检查失败：" + errorMessage(error)),
+          );
+      }, 3000);
+    }
+  });
+}
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 app.on("before-quit", (event) => {
+  if (bridgeServer) {
+    bridgeServer.disposeSync();
+    bridgeServer = null;
+  }
   if (quittingAfterSessionFlush || !browsers) return;
   event.preventDefault();
   quittingAfterSessionFlush = true;
@@ -1176,13 +930,3 @@ app.on("before-quit", (event) => {
     app.quit();
   });
 });
-ipcMain.handle(
-  "account:selection",
-  (_e, type: "video" | "image_text", accountIds: string[]) =>
-    store.update((d) => {
-      const valid = new Set(d.accounts.map((account) => account.id));
-      d.accountSelections[type] = Array.from(
-        new Set(accountIds.filter((id) => valid.has(id))),
-      );
-    }),
-);

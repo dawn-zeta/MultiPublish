@@ -43,6 +43,7 @@
 - 自动发布失败时可以直接打开对应平台后台，手动检查或继续发布。
 - 顶部提供「检查更新」：对比 GitHub 最新 Release，有新版时显示更新说明并可一键打开下载页。
 - 内置 7 个平台之外，可通过插件目录里的 JSON 配置快速接入其他视频平台（见 [docs/plugins.md](docs/plugins.md)）。
+- 支持通过 MCP / ACP 协议供外部 AI 客户端调用（见 [docs/protocols.md](docs/protocols.md)）。
 
 ## 平台支持
 
@@ -62,6 +63,15 @@
 ### 通过插件配置新增平台
 
 除内置平台外，可以把声明式的 JSON 插件放进插件目录（默认 `%APPDATA%\multipublish\plugins`），在「添加账号」弹窗里点「刷新插件列表」即可使用，无需改代码或重新打包。插件清单格式、可用步骤（上传 / 填写 / 点击 / 勾选 / 验真等）和完整示例见 [docs/plugins.md](docs/plugins.md)。
+
+### 通过 MCP / ACP 协议接入外部 AI
+
+MultiPublish 可以作为 MCP（stdio）或 ACP v1（stdio）服务端被外部 AI 客户端调用：查询平台与账号、创建草稿、预览或发布内容、查看任务和管理插件。桌面界面已运行时，协议进程会自动经本机桥接复用同一个实例，共享账号、数据与登录态。
+
+- MCP 模式：`MultiPublish.exe --mcp`
+- ACP 模式：`MultiPublish.exe --acp`
+
+写操作需经 `confirm: true`（MCP）或用户权限确认（ACP），登录、扫码与验证码始终由用户本人在 MultiPublish 窗口中完成。客户端配置示例、27 个工具清单、ACP 斜杠命令、可选的自然语言模型环境变量与安全说明见 [docs/protocols.md](docs/protocols.md)。
 
 ## 下载与安装
 

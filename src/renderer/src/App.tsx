@@ -26,6 +26,7 @@ import {
   CloseOutlined,
   DeleteOutlined,
   FileImageOutlined,
+  FileSearchOutlined,
   HomeOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -41,12 +42,19 @@ import type {
   Platform,
   PublishDraft,
   PublishTask,
+  PluginUpdateCheckResult,
+  PluginUpdateRunResult,
   UpdateCheckSuccess,
 } from "../../shared/types";
 import { builtinPlatforms } from "../../shared/platforms";
 import type { PlatformDefinition } from "../../shared/platforms";
+import PageVersionsView from "./PageVersions";
+import {
+  describePageVersionChange,
+  type PageVersionReport,
+} from "../../shared/page-versions";
 const { Header, Sider, Content } = Layout;
-type Page = "accounts" | "image" | "video";
+type Page = "accounts" | "image" | "video" | "pageVersions";
 const fallbackPlatform = (id: string): PlatformDefinition => ({
   id,
   name: id,
@@ -75,6 +83,7 @@ const statusColor = {
   logged_out: "#ff4d4f",
 };
 function Main() {
+  const { notification } = AntApp.useApp();
   const [data, setData] = useState(empty),
     [page, setPage] = useState<Page>("accounts"),
     [active, setActive] = useState<string>(),
@@ -89,6 +98,13 @@ function Main() {
     [builtinList, setBuiltinList] = useState<BuiltinPluginInfo[]>([]),
     [pluginReloading, setPluginReloading] = useState(false),
     [pluginBusy, setPluginBusy] = useState(false),
+    [pluginUpdateCheck, setPluginUpdateCheck] =
+      useState<PluginUpdateCheckResult | null>(null),
+    [pluginUpdateRun, setPluginUpdateRun] =
+      useState<PluginUpdateRunResult | null>(null),
+    [pluginUpdateChecking, setPluginUpdateChecking] = useState(false),
+    [pluginUpdateRunning, setPluginUpdateRunning] = useState(false),
+    [pluginUpdatingIds, setPluginUpdatingIds] = useState<string[]>([]),
     [editFile, setEditFile] = useState<string | null>(null),
     [editBuiltinId, setEditBuiltinId] = useState<string | null>(null),
     [editText, setEditText] = useState(""),
@@ -100,6 +116,10 @@ function Main() {
     [resetBuiltinId, setResetBuiltinId] = useState<string | null>(null),
     [checkingUpdate, setCheckingUpdate] = useState(false),
     [updateInfo, setUpdateInfo] = useState<UpdateCheckSuccess | null>(null),
+    [pageVersionReport, setPageVersionReport] =
+      useState<PageVersionReport | null>(null),
+    [pageVersionChecking, setPageVersionChecking] = useState(false),
+    notifiedPageVersionRef = useRef(""),
     editorRef = useRef<HTMLDivElement>(null),
     host = useRef<HTMLDivElement>(null);
   const platformMap = useMemo(
@@ -131,6 +151,57 @@ function Main() {
   };
   const refreshPlugins = async () => {
     syncPlugins(await window.multiPublish.getPlugins());
+  };
+  const checkPluginUpdates = async () => {
+    if (pluginUpdateChecking || pluginUpdateRunning) return;
+    setPluginUpdateChecking(true);
+    try {
+      const result = await window.multiPublish.checkPluginUpdates();
+      setPluginUpdateCheck(result);
+      if (result.ok) {
+        if (result.updates > 0) message.success(result.message);
+        else message.info(result.message);
+      } else {
+        message.error(result.message);
+      }
+    } catch (error) {
+      message.error("检查插件更新失败：" + errorText(error));
+    } finally {
+      setPluginUpdateChecking(false);
+    }
+  };
+  const runPluginUpdate = async (ids?: string[]) => {
+    if (pluginUpdateRunning || pluginUpdateChecking) return;
+    const targets =
+      ids && ids.length
+        ? ids
+        : (pluginUpdateCheck?.items ?? [])
+            .filter((item) => item.status === "update")
+            .map((item) => item.id);
+    if (!targets.length) {
+      message.info("没有可更新的插件");
+      return;
+    }
+    setPluginUpdateRunning(true);
+    setPluginUpdatingIds(targets);
+    try {
+      const result = await window.multiPublish.updateRemotePlugins(ids);
+      setPluginUpdateRun(result);
+      if (result.ok) message.success(result.message);
+      else message.warning(result.message);
+      await refreshPlugins();
+      try {
+        const checked = await window.multiPublish.checkPluginUpdates();
+        setPluginUpdateCheck(checked);
+      } catch {
+        // 更新完成后刷新检查结果失败时保留现有状态
+      }
+    } catch (error) {
+      message.error("更新插件失败：" + errorText(error));
+    } finally {
+      setPluginUpdateRunning(false);
+      setPluginUpdatingIds([]);
+    }
   };
   const startEditPlugin = async (file: string) => {
     try {
@@ -334,6 +405,83 @@ function Main() {
     }
   };
   const refresh = () => window.multiPublish.getData().then(setData);
+  const applyPageVersionReport = (report: PageVersionReport) => {
+    setPageVersionReport(report);
+    if (!report.changed.length) {
+      notifiedPageVersionRef.current = "";
+      return;
+    }
+    const signature = report.changed
+      .map((item) => {
+        const observation = item.observation;
+        const markers = (observation?.markers ?? [])
+          .map((marker) => `${marker.expected}>${marker.observed}`)
+          .join(",");
+        return `${item.key}@${observation?.checkedAt ?? ""}:${markers}`;
+      })
+      .join("|");
+    if (signature === notifiedPageVersionRef.current) return;
+    notifiedPageVersionRef.current = signature;
+    notification.warning({
+      key: "page-version-changed",
+      message: `检测到 ${report.changed.length} 个平台官方页面可能已改版`,
+      description: (
+        <div className="page-version-notice">
+          {report.changed.slice(0, 4).map((item) => (
+            <div key={item.key}>{describePageVersionChange(item)}</div>
+          ))}
+          {report.changed.length > 4 && (
+            <div>
+              ……其余 {report.changed.length - 4} 项请在“页面版本”页查看
+            </div>
+          )}
+        </div>
+      ),
+      duration: 15,
+      onClick: () => setPage("pageVersions"),
+    });
+  };
+  const checkPageVersions = async () => {
+    if (pageVersionChecking) return;
+    setPageVersionChecking(true);
+    try {
+      const report = await window.multiPublish.checkPageVersions();
+      applyPageVersionReport(report);
+      if (!report.changed.length) {
+        const unavailable = report.items.filter(
+          (item) => item.observation?.status === "unavailable",
+        ).length;
+        if (unavailable > 0)
+          message.warning(
+            `检查完成：${report.items.length - unavailable} 个页面与基线一致，${unavailable} 个页面暂时无法检测`,
+          );
+        else
+          message.success(
+            `检查完成：全部 ${report.items.length} 个页面与官方版号基线一致`,
+          );
+      }
+    } catch (error) {
+      message.error("检查页面版本失败：" + errorText(error));
+    } finally {
+      setPageVersionChecking(false);
+    }
+  };
+  useEffect(() => {
+    let cancelled = false;
+    window.multiPublish
+      .getPageVersions()
+      .then((report) => {
+        if (!cancelled) applyPageVersionReport(report);
+      })
+      .catch(() => undefined);
+    const off = window.multiPublish.onPageVersionsUpdated((report) => {
+      applyPageVersionReport(report);
+    });
+    return () => {
+      cancelled = true;
+      off();
+    };
+  }, []);
   useEffect(() => {
     refresh();
     window.multiPublish
@@ -464,6 +612,22 @@ function Main() {
             },
             { key: "image", icon: <FileImageOutlined />, label: "图文发布" },
             { key: "video", icon: <VideoCameraOutlined />, label: "视频发布" },
+            {
+              key: "pageVersions",
+              icon: <FileSearchOutlined />,
+              label:
+                (pageVersionReport?.changed.length ?? 0) > 0 ? (
+                  <Space size={6}>
+                    页面版本
+                    <Badge
+                      count={pageVersionReport?.changed.length}
+                      size="small"
+                    />
+                  </Space>
+                ) : (
+                  "页面版本"
+                ),
+            },
           ]}
         />
         <div className="header-actions">
@@ -618,6 +782,12 @@ function Main() {
               )}
             </Content>
           </Layout>
+        ) : page === "pageVersions" ? (
+          <PageVersionsView
+            report={pageVersionReport}
+            checking={pageVersionChecking}
+            onCheck={() => void checkPageVersions()}
+          />
         ) : (
           <Publish
             type={page === "video" ? "video" : "image_text"}
@@ -721,6 +891,26 @@ function Main() {
             <Space size={8}>
               <Button
                 size="small"
+                icon={<ReloadOutlined />}
+                loading={pluginUpdateChecking}
+                disabled={pluginBusy || pluginUpdateRunning}
+                onClick={() => checkPluginUpdates()}
+              >
+                检查插件更新
+              </Button>
+              {pluginUpdateCheck && pluginUpdateCheck.updates > 0 && (
+                <Button
+                  size="small"
+                  type="primary"
+                  loading={pluginUpdateRunning}
+                  disabled={pluginBusy || pluginUpdateChecking}
+                  onClick={() => runPluginUpdate()}
+                >
+                  更新全部（{pluginUpdateCheck.updates}）
+                </Button>
+              )}
+              <Button
+                size="small"
                 disabled={pluginBusy}
                 onClick={importPluginFromFile}
               >
@@ -750,8 +940,158 @@ function Main() {
             {pluginErrors.length > 0
               ? `，${pluginErrors.length} 个文件未加载`
               : ""}
-            ；均可编辑与导出，保存后立即生效
+            ；内置平台使用 v2 基础清单，均可编辑与导出，保存后立即生效；插件与内置平台均可从插件仓库在线检查并更新
           </Typography.Text>
+          {pluginUpdateCheck && (
+            <div className="plugin-update-panel">
+              <div className="plugin-update-head">
+                <Space size={8} wrap>
+                  <Typography.Text strong>插件更新</Typography.Text>
+                  <Typography.Text
+                    type={pluginUpdateCheck.ok ? "secondary" : "danger"}
+                    className="plugin-update-message"
+                  >
+                    {pluginUpdateCheck.message}
+                  </Typography.Text>
+                  {pluginUpdateCheck.tag && (
+                    <Tag color="blue">{pluginUpdateCheck.tag}</Tag>
+                  )}
+                  {pluginUpdateCheck.releaseUrl && (
+                    <Button
+                      size="small"
+                      type="link"
+                      className="plugin-update-link"
+                      onClick={() =>
+                        window.multiPublish
+                          .openUpdateUrl(pluginUpdateCheck.releaseUrl!)
+                          .catch((error) =>
+                            message.error(
+                              "打开 Release 页面失败：" + errorText(error),
+                            ),
+                          )
+                      }
+                    >
+                      查看 Release
+                    </Button>
+                  )}
+                </Space>
+                <Space size={8} wrap>
+                  <Typography.Text type="secondary" className="plugin-update-meta">
+                    当前内核 {pluginUpdateCheck.currentEngineVersion}
+                  </Typography.Text>
+                  <Button
+                    size="small"
+                    type="link"
+                    onClick={() => setPluginUpdateCheck(null)}
+                  >
+                    收起
+                  </Button>
+                </Space>
+              </div>
+              {pluginUpdateCheck.items.length > 0 && (
+                <div className="plugin-update-list">
+                  {pluginUpdateCheck.items.map((item) => {
+                    const updating = pluginUpdatingIds.includes(item.id);
+                    return (
+                      <div className="plugin-update-item" key={item.id}>
+                        <div className="plugin-row-info">
+                          <Space size={8} wrap>
+                            <Typography.Text strong>
+                              {item.name}（{item.id}）
+                            </Typography.Text>
+                            {item.status === "update" && (
+                              <Tag color="orange">可更新</Tag>
+                            )}
+                            {item.status === "up-to-date" && (
+                              <Tag color="green">已是最新</Tag>
+                            )}
+                            {item.status === "skipped" && (
+                              <Tag>已跳过</Tag>
+                            )}
+                          </Space>
+                          <Typography.Text
+                            type="secondary"
+                            className="plugin-row-sub"
+                          >
+                            {item.installedVersion
+                              ? `已安装 v${item.installedVersion} → 最新 v${item.latestVersion}`
+                              : `最新 v${item.latestVersion}`}
+                            {` · 需要内核 ${item.engine}`}
+                            {item.installedFile ? ` · 文件 ${item.installedFile}` : ""}
+                          </Typography.Text>
+                          {item.skipMessage && (
+                            <Typography.Text
+                              type="secondary"
+                              className="plugin-row-sub"
+                            >
+                              跳过原因：{item.skipMessage}
+                            </Typography.Text>
+                          )}
+                          {item.notes && (
+                            <Typography.Text
+                              type="secondary"
+                              className="plugin-update-notes"
+                            >
+                              更新说明：{item.notes}
+                            </Typography.Text>
+                          )}
+                        </div>
+                        {item.status === "update" && (
+                          <Button
+                            size="small"
+                            type="primary"
+                            loading={updating}
+                            disabled={
+                              pluginBusy ||
+                              pluginUpdateChecking ||
+                              (pluginUpdateRunning && !updating)
+                            }
+                            onClick={() => runPluginUpdate([item.id])}
+                          >
+                            {updating ? "更新中" : "更新"}
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {pluginUpdateRun && pluginUpdateRun.items.length > 0 && (
+                <div className="plugin-update-run">
+                  <Typography.Text
+                    type={pluginUpdateRun.ok ? "success" : "warning"}
+                    className="plugin-update-run-title"
+                  >
+                    上次更新结果：{pluginUpdateRun.message}
+                  </Typography.Text>
+                  {pluginUpdateRun.items.map((item, index) => (
+                    <Typography.Text
+                      key={item.id + "-" + index}
+                      type={
+                        item.status === "updated"
+                          ? "success"
+                          : item.status === "failed"
+                            ? "danger"
+                            : "secondary"
+                      }
+                      className="plugin-update-run-item"
+                    >
+                      {item.id}：
+                      {item.status === "updated"
+                        ? "已更新"
+                        : item.status === "failed"
+                          ? "更新失败"
+                          : "已跳过"}
+                      {item.fromVersion || item.toVersion
+                        ? `（${item.fromVersion ? "v" + item.fromVersion : "?"} → ${item.toVersion ? "v" + item.toVersion : "?"}）`
+                        : ""}
+                      {item.message ? ` · ${item.message}` : ""}
+                    </Typography.Text>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {editFile !== null || editBuiltinId !== null ? (
             <div className="plugin-editor" ref={editorRef}>
               <Typography.Text className="plugin-editor-title">
@@ -761,7 +1101,7 @@ function Main() {
               </Typography.Text>
               {editBuiltinId !== null && (
                 <Typography.Text type="secondary" className="plugin-manager-desc">
-                  {`保存后生成覆盖配置并立即生效：publish.steps 留空沿用内置发布引擎（仅应用改动的名称、颜色、地址与验真参数）；填写 steps 则改用 JSON 配方接管发布`}
+                  {`保存后立即生效并写入 plugins 目录：publish.steps 为空时沿用内置发布引擎（仅应用名称、颜色、地址、能力与验真参数）；填写 steps 则改用 v2 配方接管发布`}
                 </Typography.Text>
               )}
               <Input.TextArea
@@ -861,9 +1201,13 @@ function Main() {
                       type="secondary"
                       className="plugin-row-sub"
                     >
-                      {b.overridden && b.file
-                        ? `已覆盖默认配置：${b.file}${b.author ? ` · 作者 ${b.author}` : ""}`
-                        : "默认内置配置（未覆盖）"}
+                      {b.file
+                        ? `文件：${b.file}${
+                            b.schemaVersion === 2
+                              ? ` · v2 清单${b.engine ? `（内核 ${b.engine}）` : ""}`
+                              : " · v1 配置"
+                          }${b.author ? ` · 作者 ${b.author}` : ""}`
+                        : "使用软件内置默认 v2 基础清单"}
                     </Typography.Text>
                   </div>
                   <Space size={0}>
@@ -883,17 +1227,15 @@ function Main() {
                     >
                       导出
                     </Button>
-                    {b.overridden && (
-                      <Button
-                        size="small"
-                        type="link"
-                        danger
-                        disabled={pluginBusy}
-                        onClick={() => setResetBuiltinId(b.id)}
-                      >
-                        恢复默认
-                      </Button>
-                    )}
+                    <Button
+                      size="small"
+                      type="link"
+                      danger
+                      disabled={pluginBusy}
+                      onClick={() => setResetBuiltinId(b.id)}
+                    >
+                      恢复默认
+                    </Button>
                   </Space>
                 </div>
               ))}
@@ -918,6 +1260,9 @@ function Main() {
                       className="plugin-row-sub"
                     >
                       文件：{p.file}
+                      {p.schemaVersion === 2
+                        ? ` · v2 配方${p.engine ? `（内核 ${p.engine}）` : ""}`
+                        : " · v1 配方"}
                       {p.author ? ` · 作者 ${p.author}` : ""}
                     </Typography.Text>
                   </div>
@@ -1026,9 +1371,9 @@ function Main() {
               ? `${info.name}（${info.id}）`
               : resetBuiltinId ?? "";
             const file = info?.file
-              ? `「${info.file}」`
-              : "文件";
-            return `将删除内置平台「${label}」的覆盖配置${file}并重新加载，恢复为软件内置的默认配置；已创建的账号和任务不受影响。`;
+              ? `配置文件「${info.file}」`
+              : "配置文件";
+            return `将把内置平台「${label}」的${file}恢复为软件内置的默认 v2 基础清单（publish.steps 为空，沿用内置发布引擎）；已创建的账号和任务不受影响。`;
           })()}
         </Typography.Text>
       </Modal>
@@ -1633,6 +1978,8 @@ function PublishRecords({
           <Tag color="processing">正在上传</Tag>
         ) : t.status === "publishing" ? (
           <Tag color="processing">正在发布</Tag>
+        ) : t.status === "manual_required" ? (
+          <Tag color="warning">需人工验证</Tag>
         ) : (
           <Tag color="warning">待处理</Tag>
         ),

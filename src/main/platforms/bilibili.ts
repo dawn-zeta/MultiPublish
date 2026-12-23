@@ -8,6 +8,21 @@ import type {
   PlatformUploadHost,
 } from "./types.ts";
 import { formatScheduleTime } from "./utils.ts";
+import {
+  getKeywords,
+  getKeywordExactSource,
+} from "../keywords.ts";
+import {
+  parseUploadProgressSample,
+  PublishUploadTracker,
+  type PublishReadyWaitOptions,
+} from "../publish-upload-watchdog.ts";
+
+const kwJson = (key: string) => JSON.stringify(getKeywords("bilibili", key));
+const kwLowerJson = (key: string) =>
+  JSON.stringify(getKeywords("bilibili", key).map((word) => word.toLowerCase()));
+const kwExactSrc = (key: string) =>
+  JSON.stringify(getKeywordExactSource("bilibili", key));
 
 function evaluateLogin(ctx: LoginContext): LoginDecision {
   return {
@@ -20,7 +35,15 @@ function evaluateLogin(ctx: LoginContext): LoginDecision {
 
 async function editorReady(wc: WebContents): Promise<boolean> {
   const ready = await wc.executeJavaScript(
-    "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const nodes=all(document);const url=/member\\.bilibili\\.com\\/platform\\/upload\\/video(?:\\/|$)/.test(location.href);const fields=nodes.filter(e=>visible(e)&&(e.matches?.('input,textarea,[contenteditable=true]')||e.getAttribute?.('contenteditable')==='true'));const title=fields.some(e=>/标题|稿件标题|视频标题/.test(e.getAttribute?.('placeholder')||''));const declaration=fields.some(e=>/创建声明|创作声明|自制声明/.test(e.getAttribute?.('placeholder')||''));const text=((document.body?.innerText||'')+' '+nodes.map(e=>(e.textContent||'').trim()).join(' ')).slice(-16000);const editor=title||declaration||/立即投稿|立即投稿|投稿类型|自制声明|添加标签|视频封面/.test(text);const uploadDone=/上传完成|视频已上传|转码完成|视频预览/.test(text)||nodes.some(e=>visible(e)&&e.tagName==='VIDEO');return{ok:url&&editor,uploadDone,fields:fields.length,url,text:text.slice(-1800)}})()",
+    "(()=>{const titleKw=" +
+      kwJson("titleHints") +
+      ";const declKw=" +
+      kwJson("declarationPlaceholders") +
+      ";const editorKw=" +
+      kwJson("editorReadyWords") +
+      ";const uploadDoneKw=" +
+      kwJson("uploadDoneWords") +
+      ";const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const nodes=all(document);const url=/member\\.bilibili\\.com\\/platform\\/upload\\/video(?:\\/|$)/.test(location.href);const fields=nodes.filter(e=>visible(e)&&(e.matches?.('input,textarea,[contenteditable=true]')||e.getAttribute?.('contenteditable')==='true'));const title=fields.some(e=>titleKw.some(w=>(e.getAttribute?.('placeholder')||'').includes(w)));const declaration=fields.some(e=>declKw.some(w=>(e.getAttribute?.('placeholder')||'').includes(w)));const text=((document.body?.innerText||'')+' '+nodes.map(e=>(e.textContent||'').trim()).join(' ')).slice(-16000);const editor=title||declaration||editorKw.some(w=>text.includes(w));const uploadDone=uploadDoneKw.some(w=>text.includes(w))||nodes.some(e=>visible(e)&&e.tagName==='VIDEO');return{ok:url&&editor,uploadDone,fields:fields.length,url,text:text.slice(-1800)}})()",
   );
   return Boolean(ready?.ok || (ready?.uploadDone && ready?.fields > 0));
 }
@@ -31,6 +54,12 @@ async function waitForVideoInput(
   rt: PlatformRuntime,
 ) {
   const start = Date.now();
+  const staleMarks = getKeywords("bilibili", "staleInputMarks").map((word) =>
+    word.toLowerCase(),
+  );
+  const inputHints = getKeywords("bilibili", "uploadInputHints").map((word) =>
+    word.toLowerCase(),
+  );
   while (Date.now() - start < timeout) {
     try {
       if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
@@ -73,11 +102,13 @@ async function waitForVideoInput(
               : undefined
         ) {
           const context = (current.attributes || []).join(" ");
+          const lowerContext = context.toLowerCase();
           if (/display\s*:\s*none|visibility\s*:\s*hidden/i.test(context))
             score += 500;
-          if (/draft|history|old|stale|草稿|历史|旧稿|已上传/i.test(context))
+          if (staleMarks.some((word) => lowerContext.includes(word)))
             score += 10000;
-          if (/upload|video|drag|上传|视频|拖拽/i.test(context)) score -= 100;
+          if (inputHints.some((word) => lowerContext.includes(word)))
+            score -= 100;
         }
         candidates.push({
           nodeId: node.backendNodeId || node.nodeId,
@@ -107,7 +138,9 @@ async function selectBilibiliDeclaration(
     process.env.MULTIPUBLISH_BILIBILI_DECLARATION_PROBE === "1";
   const warning = (await wc
     .executeJavaScript(
-      "/请添加创作声明|请选择创作声明|创作声明不能为空/.test(document.body?.innerText||'')",
+      "(()=>{const kw=" +
+        kwJson("declarationWarningWords") +
+        ";const t=document.body?.innerText||'';return kw.some(w=>t.includes(w))})()",
     )
     .catch(() => false)) as boolean;
   if (!probeMode && !force && !warning)
@@ -115,14 +148,18 @@ async function selectBilibiliDeclaration(
   // 幂等：已设上值就不重复点击（避免覆盖用户/产品已选的声明类型）
   const beforeValue = (await wc
     .executeJavaScript(
-      "(()=>{const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const i=all(document).find(e=>e.tagName==='INPUT'&&/创作声明/.test(e.placeholder||''));return i?(i.value||''):''})()",
+      "(()=>{const hints=" +
+        kwJson("declarationFieldHints") +
+        ";const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const i=all(document).find(e=>e.tagName==='INPUT'&&hints.some(w=>(e.placeholder||'').includes(w)));return i?(i.value||''):''})()",
     )
     .catch(() => "")) as string;
   if (beforeValue && !probeMode)
     return { needed: false, fixed: true, found: true, value: beforeValue };
   const clicked = (await wc
     .executeJavaScript(
-      "(()=>{const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const items=all(document).filter(e=>{const c=String(e.className||'');return /bcc-option/.test(c)&&(e.tagName==='LI'||e.tagName==='SPAN')});const pick=t=>items.find(e=>e.tagName==='LI'&&(e.textContent||'').trim()===t)||items.find(e=>(e.textContent||'').trim()===t);const target=pick('含AI生成内容')||pick('内容无需标注')||items.find(e=>e.tagName==='LI');if(!target)return{found:false,items:items.length};target.click();return{found:true,text:(target.textContent||'').trim(),tag:target.tagName,cls:String(target.className||''),items:items.length}})()",
+      "(()=>{const opts=" +
+        kwJson("declarationOptions") +
+        ";const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const items=all(document).filter(e=>{const c=String(e.className||'');return /bcc-option/.test(c)&&(e.tagName==='LI'||e.tagName==='SPAN')});const pick=t=>items.find(e=>e.tagName==='LI'&&(e.textContent||'').trim()===t)||items.find(e=>(e.textContent||'').trim()===t);const target=opts.map(pick).find(Boolean)||items.find(e=>e.tagName==='LI');if(!target)return{found:false,items:items.length};target.click();return{found:true,text:(target.textContent||'').trim(),tag:target.tagName,cls:String(target.className||''),items:items.length}})()",
     )
     .catch(() => ({ found: false }))) as {
     found: boolean;
@@ -132,7 +169,11 @@ async function selectBilibiliDeclaration(
   await rt.sleep(900);
   const state = (await wc
     .executeJavaScript(
-      "(()=>{const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const i=all(document).find(e=>e.tagName==='INPUT'&&/创作声明/.test(e.placeholder||''));return{value:i?(i.value||''):'',warning:/请添加创作声明|请选择创作声明|创作声明不能为空/.test(document.body?.innerText||'')}})()",
+      "(()=>{const hints=" +
+        kwJson("declarationFieldHints") +
+        ";const warnKw=" +
+        kwJson("declarationWarningWords") +
+        ";const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const i=all(document).find(e=>e.tagName==='INPUT'&&hints.some(w=>(e.placeholder||'').includes(w)));const body=document.body?.innerText||'';return{value:i?(i.value||''):'',warning:warnKw.some(w=>body.includes(w))}})()",
     )
     .catch(() => ({ value: "", warning: false }))) as {
     value: string;
@@ -166,6 +207,9 @@ async function selectBilibiliDeclaration(
 }
 
 async function listBilibiliVideoInputNodes(wc: WebContents) {
+  const staleMarks = getKeywords("bilibili", "staleInputMarks").map((word) =>
+    word.toLowerCase(),
+  );
   try {
     if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
     await wc.debugger.sendCommand("DOM.enable");
@@ -202,7 +246,7 @@ async function listBilibiliVideoInputNodes(wc: WebContents) {
             : undefined
       ) {
         const context = (current.attributes || []).join(" ");
-        if (/draft|history|old|stale|草稿|历史|旧稿|已上传/i.test(context)) {
+        if (staleMarks.some((word) => context.toLowerCase().includes(word))) {
           stale = true;
           break;
         }
@@ -225,7 +269,15 @@ async function waitForUploadStart(
   while (Date.now() - start < timeout) {
     const state = await wc
       .executeJavaScript(
-        "(()=>{const text=document.body?.innerText||'';const visible=e=>!!e&&e.offsetParent!==null;return{uploading:/上传中|正在上传|剩余时间|上传速度|上传进度|正在转码|转码中|上传完成|秒传|上传成功|视频预览/.test(text),editor:/稿件标题|立即投稿|投稿类型|添加标签/.test(text)||[...document.querySelectorAll('input,textarea')].some(e=>visible(e)&&/标题|稿件标题|视频标题/.test(e.placeholder||'')),video:[...document.querySelectorAll('video')].some(visible),landing:/点击上传或将视频拖拽到此区域/.test(text)}})()",
+        "(()=>{const startKw=" +
+          kwJson("uploadStartWords") +
+          ";const editorKw=" +
+          kwJson("uploadEditorWords") +
+          ";const titleKw=" +
+          kwJson("titleHints") +
+          ";const landingKw=" +
+          kwJson("uploadLandingWords") +
+          ";const text=document.body?.innerText||'';const visible=e=>!!e&&e.offsetParent!==null;return{uploading:startKw.some(w=>text.includes(w)),editor:editorKw.some(w=>text.includes(w))||[...document.querySelectorAll('input,textarea')].some(e=>visible(e)&&titleKw.some(w=>(e.placeholder||'').includes(w))),video:[...document.querySelectorAll('video')].some(visible),landing:landingKw.some(w=>text.includes(w))}})()",
       )
       .catch(() => ({
         uploading: false,
@@ -246,27 +298,43 @@ async function cleanupBilibiliPageEntries(
   mode: "restored" | "zombie",
 ) {
   const modeJson = JSON.stringify(mode);
+  const replaceWordsJson = kwJson("replaceVideoWords");
+  const uploadWordsJson = kwJson("cleanupUploadingWords");
+  const doneWordsJson = kwJson("cleanupDoneWords");
+  const deleteWordsJson = kwJson("deleteButtonWords");
+  const deleteClassJson = kwLowerJson("deleteClassWords");
   return await wc
     .executeJavaScript(
       "(()=>{" +
+        "const replaceWords=" +
+        replaceWordsJson +
+        ";const uploadWords=" +
+        uploadWordsJson +
+        ";const doneWords=" +
+        doneWordsJson +
+        ";const deleteWords=" +
+        deleteWordsJson +
+        ";const deleteCls=" +
+        deleteClassJson +
+        ";" +
         "const body=document.body?.innerText||'';" +
         "const mode=" +
         modeJson +
         ";" +
         "let markers=[];" +
         "if(mode==='restored'){" +
-        "if(!/更换视频/.test(body))return{need:false,reason:'no-restored'};" +
-        "markers=[...document.querySelectorAll('button,div,span,a')].filter(e=>e.getClientRects?.().length>0&&(e.textContent||'').trim()==='更换视频');" +
+        "if(!replaceWords.some(w=>body.includes(w)))return{need:false,reason:'no-restored'};" +
+        "markers=[...document.querySelectorAll('button,div,span,a')].filter(e=>e.getClientRects?.().length>0&&replaceWords.includes((e.textContent||'').trim()));" +
         "}else{" +
-        "if(!/上传中/.test(body)||!/上传完成|更换视频/.test(body))return{need:false,reason:'no-zombie'};" +
-        "markers=[...document.querySelectorAll('div,li,span,p')].filter(e=>e.getClientRects?.().length>0&&(e.textContent||'').includes('上传中')).sort((a,b)=>(a.textContent||'').length-(b.textContent||'').length).slice(0,2);" +
+        "if(!uploadWords.some(w=>body.includes(w))||!doneWords.some(w=>body.includes(w)))return{need:false,reason:'no-zombie'};" +
+        "markers=[...document.querySelectorAll('div,li,span,p')].filter(e=>e.getClientRects?.().length>0&&uploadWords.some(w=>(e.textContent||'').includes(w))).sort((a,b)=>(a.textContent||'').length-(b.textContent||'').length).slice(0,2);" +
         "}" +
         "const results=[];let clicked=0;" +
         "for(const marker of markers.slice(0,4)){" +
         "let root=marker;" +
         "for(let i=0;i<8&&root&&root!==document.body;i++,root=root.parentElement){const t=(root.textContent||'');if(t.length>60&&t.length<600)break;}" +
         "if(!root||root===document.body)continue;" +
-        "const dels=[...root.querySelectorAll('button,[role=button],i,[class*=delete],[class*=close],[class*=remove]')].filter(e=>e.getClientRects?.().length>0&&(/^删除$/.test((e.textContent||'').trim())||/delete|close|remove/i.test(String(e.className||''))));" +
+        "const dels=[...root.querySelectorAll('button,[role=button],i,[class*=delete],[class*=close],[class*=remove]')].filter(e=>e.getClientRects?.().length>0&&(deleteWords.includes((e.textContent||'').trim())||deleteCls.some(w=>String(e.className||'').toLowerCase().includes(w))));" +
         "const del=dels[0];" +
         "results.push({text:(root.textContent||'').slice(0,80),delFound:!!del,delCls:del?String(del.className||'').slice(0,80):'',html:root.outerHTML.slice(0,700)});" +
         "if(del){del.click();clicked++;}" +
@@ -305,7 +373,9 @@ async function uploadBilibiliVideo(
     for (let wait = 0; wait < 25; wait += 2) {
       const appeared = await wc
         .executeJavaScript(
-          "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0;return [...document.querySelectorAll('*')].some(e=>visible(e)&&/上传视频|点击上传|选择视频|拖拽|上传文件/.test((e.textContent||'').trim())&&(e.textContent||'').trim().length<20)})()",
+          "(()=>{const kw=" +
+            kwJson("uploadAppearedWords") +
+            ";const visible=e=>!!e&&e.getClientRects?.().length>0;return [...document.querySelectorAll('*')].some(e=>{const t=(e.textContent||'').trim();return visible(e)&&kw.some(w=>t.includes(w))&&t.length<20})})()",
         )
         .catch(() => false);
       if (appeared) break;
@@ -315,7 +385,7 @@ async function uploadBilibiliVideo(
       chooserNodeId = undefined;
       const clicked = await host.clickButtonByText(
         wc,
-        ["上传视频", "点击上传视频", "选择视频", "点击上传", "上传文件", "选择文件"],
+        getKeywords("bilibili", "uploadClickButtons"),
         false,
         true,
       );
@@ -323,7 +393,11 @@ async function uploadBilibiliVideo(
       if (!clicked) {
         fallbackClicked = await wc
           .executeJavaScript(
-            "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const nodes=all(document).filter(visible);const target=nodes.filter(e=>/上传|选择|拖拽/.test((e.textContent||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||''))&&/视频|文件|video|upload/i.test((e.textContent||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')+' '+String(e.className||''))).sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height})[0];if(!target)return false;target.click();return true})()",
+            "(()=>{const actionKw=" +
+              kwJson("uploadFallbackActionWords") +
+              ";const fileKw=" +
+              kwLowerJson("uploadFallbackFileWords") +
+              ";const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const nodes=all(document).filter(visible);const target=nodes.filter(e=>{const text=(e.textContent||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'');const ext=text+' '+String(e.className||'');const lowerExt=ext.toLowerCase();return actionKw.some(w=>text.includes(w))&&fileKw.some(w=>lowerExt.includes(w))}).sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height})[0];if(!target)return false;target.click();return true})()",
           )
           .catch(() => false);
       }
@@ -334,7 +408,9 @@ async function uploadBilibiliVideo(
         // 先落盘现场快照，再尝试直接 pierce 搜索上传 file input 绑文件
         const buttonSnapshot = await wc
           .executeJavaScript(
-            "(()=>JSON.stringify({url:location.href,frames:[...document.querySelectorAll('iframe')].map(f=>({src:(f.src||'').slice(0,120)})),buttons:[...document.querySelectorAll('button,[role=button],div,span')].filter(e=>e.getClientRects?.().length>0&&(e.textContent||'').trim().length<24).map(e=>(e.textContent||'').trim()).filter(t=>/上传|投稿|拖拽|选择|视频/.test(t)).slice(0,30),body:(document.body?.innerText||'').slice(0,1500)}))()",
+            "(()=>{const kw=" +
+              kwJson("uploadSnapshotWords") +
+              ";return JSON.stringify({url:location.href,frames:[...document.querySelectorAll('iframe')].map(f=>({src:(f.src||'').slice(0,120)})),buttons:[...document.querySelectorAll('button,[role=button],div,span')].filter(e=>e.getClientRects?.().length>0&&(e.textContent||'').trim().length<24).map(e=>(e.textContent||'').trim()).filter(t=>kw.some(w=>t.includes(w))).slice(0,30),body:(document.body?.innerText||'').slice(0,1500)})})()",
           )
           .catch(() => "");
         await rt.log(
@@ -554,7 +630,9 @@ async function uploadBilibiliVideo(
       if (!uploadStart.started) {
         missingDiag = await wc
           .executeJavaScript(
-            "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0;return JSON.stringify({url:location.href,buttons:[...document.querySelectorAll('button,[role=button],div[class*=upload],span[class*=upload]')].filter(e=>visible(e)&&/上传|选择|拖拽/.test((e.textContent||'').trim())&&(e.textContent||'').trim().length<24).map(e=>({tag:e.tagName,text:(e.textContent||'').trim().slice(0,24),cls:String(e.className||'').slice(0,90)})).slice(0,12),fileInputs:[...document.querySelectorAll('input[type=file]')].map(e=>({accept:e.accept||'',visible:visible(e),cls:String(e.className||'').slice(0,60)})),body:(document.body?.innerText||'').slice(0,1500)})})()",
+            "(()=>{const kw=" +
+              kwJson("uploadDiagWords") +
+              ";const visible=e=>!!e&&e.getClientRects?.().length>0;return JSON.stringify({url:location.href,buttons:[...document.querySelectorAll('button,[role=button],div[class*=upload],span[class*=upload]')].filter(e=>visible(e)&&kw.some(w=>(e.textContent||'').trim().includes(w))&&(e.textContent||'').trim().length<24).map(e=>({tag:e.tagName,text:(e.textContent||'').trim().slice(0,24),cls:String(e.className||'').slice(0,90)})).slice(0,12),fileInputs:[...document.querySelectorAll('input[type=file]')].map(e=>({accept:e.accept||'',visible:visible(e),cls:String(e.className||'').slice(0,60)})),body:(document.body?.innerText||'').slice(0,1500)})})()",
           )
           .catch((error) => "诊断失败：" + String(error));
       }
@@ -585,13 +663,27 @@ async function waitForBilibiliPublishReady(
   wc: WebContents,
   timeout: number,
   rt: PlatformRuntime,
+  options?: PublishReadyWaitOptions,
 ) {
-  const start = Date.now();
+  const tracker =
+    options?.tracker ??
+    new PublishUploadTracker({
+      platform: "bilibili",
+      baseTimeoutMs: timeout,
+      fileSizeBytes: options?.fileSizeBytes,
+      hardDeadline: options?.hardDeadline,
+    });
   let lastDiagnosticAt = 0;
-  while (Date.now() - start < timeout) {
+  while (Date.now() < tracker.currentDeadline()) {
     const state = await wc
       .executeJavaScript(
-        "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const nodes=all(document).filter(visible);const buttons=nodes.filter(e=>e.matches?.('button,[role=button],a,div,span')&&/^(立即投稿|投稿|发布)$/.test((e.textContent||'').trim()));const publish=buttons.some(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&!String(e.className||'').includes('disabled'));const title=nodes.find(e=>e.matches?.('input,textarea,[contenteditable=true]')&&/标题|稿件标题|视频标题/.test(e.getAttribute('placeholder')||''));const titleValue=typeof title?.value==='string'?title.value:(title?.textContent||'');const text=(document.body?.innerText||'').slice(-16000);return{publish,title:!!titleValue.trim(),failed:/上传失败|转码失败|无视频流信息/.test(text),url:location.href,text:text.slice(-2500)}})()",
+        "(()=>{const publishRe=new RegExp(" +
+          kwExactSrc("publishReadyButtons") +
+          ");const titleKw=" +
+          kwJson("titleHints") +
+          ";const failedKw=" +
+          kwJson("uploadFailedWords") +
+          ";const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const nodes=all(document).filter(visible);const buttons=nodes.filter(e=>e.matches?.('button,[role=button],a,div,span')&&publishRe.test((e.textContent||'').trim()));const publish=buttons.some(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&!String(e.className||'').includes('disabled'));const title=nodes.find(e=>e.matches?.('input,textarea,[contenteditable=true]')&&titleKw.some(w=>(e.getAttribute('placeholder')||'').includes(w)));const titleValue=typeof title?.value==='string'?title.value:(title?.textContent||'');const text=document.body?.innerText||'';return{publish,title:!!titleValue.trim(),failed:failedKw.some(w=>text.includes(w)),url:location.href,text:text.slice(-12000)}})()",
       )
       .catch(() => ({ publish: false, title: false, failed: false, url: wc.getURL(), text: "" }));
     if (state.failed) throw new Error("B站平台返回视频上传失败");
@@ -608,10 +700,33 @@ async function waitForBilibiliPublishReady(
     // Ling 批次实证——上传 0%（0.0MB/s）时"立即投稿"按钮+标题已就绪
     // 即放行，随后 setBilibiliSchedule 找不到定时开关（尚未渲染）导致
     // 整个任务失败。上传进行中必须继续等。
-    const uploadOngoing = /上传中|当前速度|剩余时间/.test(state.text);
+    const uploadOngoing = getKeywords("bilibili", "uploadOngoingWords").some(
+      (word) => state.text.includes(word),
+    );
     if (state.publish && state.title && !uploadOngoing) return true;
+    const watch = tracker.observe(parseUploadProgressSample(String(state.text || "")));
+    if (watch.notice) await options?.onNotice?.("uploading", watch.notice);
+    if (!watch.keepWaiting) {
+      await rt.log(
+        "bilibili-upload-watchdog-stop " +
+          JSON.stringify({
+            reason: watch.reason,
+            detail: tracker.failureDetail(),
+          }),
+      );
+      return false;
+    }
     await rt.sleep(1500);
   }
+  const finalWatch = tracker.observe({});
+  if (finalWatch.notice) await options?.onNotice?.("uploading", finalWatch.notice);
+  await rt.log(
+    "bilibili-upload-watchdog-stop " +
+      JSON.stringify({
+        reason: finalWatch.reason,
+        detail: tracker.failureDetail(),
+      }),
+  );
   return false;
 }
 
@@ -632,7 +747,9 @@ async function setBilibiliSchedule(
   // 短信验证弹窗挡住时不做无效操作
   const blocked = await wc
     .executeJavaScript(
-      "!!document.querySelector('input.sms-cell')&&/请完成短信验证/.test(document.body?.innerText||'')",
+      "(()=>{const kw=" +
+        kwJson("smsVerifyWords") +
+        ";return !!document.querySelector('input.sms-cell')&&kw.some(w=>(document.body?.innerText||'').includes(w))})()",
     )
     .catch(() => false);
   if (blocked)
@@ -658,7 +775,9 @@ async function setBilibiliSchedule(
     await rt.sleep(1000);
     on = await wc
       .executeJavaScript(
-        "(()=>{const el=document.querySelector('.time-container .switch-container');return !!(el&&(el.querySelector('.switch-roll[class*=on]')||el.closest('.is-on')||el.className.includes('active'))}||/定时发布时间|预约发布时间/.test(document.querySelector('.time-container')?.innerText||'')})()",
+        "(()=>{const kw=" +
+          kwJson("scheduleOnWords") +
+          ";const el=document.querySelector('.time-container .switch-container');const t=document.querySelector('.time-container')?.innerText||'';return !!(el&&(el.querySelector('.switch-roll[class*=on]')||el.closest('.is-on')||el.className.includes('active'))||kw.some(w=>t.includes(w)))})()",
       )
       .catch(() => false);
   }
@@ -708,8 +827,8 @@ export function createBilibiliPlugin(rt: PlatformRuntime): BuiltinPlatformPlugin
     },
     evaluateLogin,
     editorReady,
-    waitForPublishReady: (wc, timeout) =>
-      waitForBilibiliPublishReady(wc, timeout, rt),
+    waitForPublishReady: (wc, timeout, options) =>
+      waitForBilibiliPublishReady(wc, timeout, rt, options),
     setSchedule: (wc, scheduledAt) =>
       setBilibiliSchedule(wc, scheduledAt, rt),
     cleanupUploadPage: (wc, mode) => cleanupBilibiliPageEntries(wc, mode),

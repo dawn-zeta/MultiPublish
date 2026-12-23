@@ -4,12 +4,23 @@ import type {
   AccountSelections,
   BrowserBounds,
   ContentType,
+  PluginUpdateCheckResult,
+  PluginUpdateRunResult,
   PublishDraft,
 } from "../shared/types";
+import type { PageVersionReport } from "../shared/page-versions";
 contextBridge.exposeInMainWorld("multiPublish", {
   getData: () => ipcRenderer.invoke("data:get"),
   getVersion: () => ipcRenderer.invoke("app:version"),
   getRecovery: () => ipcRenderer.invoke("data:recovery"),
+  getPageVersions: () => ipcRenderer.invoke("pageVersions:get"),
+  checkPageVersions: () => ipcRenderer.invoke("pageVersions:check"),
+  onPageVersionsUpdated: (callback: (report: PageVersionReport) => void) => {
+    const listener = (_event: unknown, report: PageVersionReport) =>
+      callback(report);
+    ipcRenderer.on("page-versions:updated", listener);
+    return () => ipcRenderer.removeListener("page-versions:updated", listener);
+  },
   checkUpdate: () => ipcRenderer.invoke("app:checkUpdate"),
   openUpdateUrl: (url: string) => ipcRenderer.invoke("app:openUpdateUrl", url),
   getPlugins: () => ipcRenderer.invoke("plugins:list"),
@@ -34,6 +45,10 @@ contextBridge.exposeInMainWorld("multiPublish", {
     ipcRenderer.invoke("plugins:reset-builtin", id),
   exportBuiltinPlugin: (id: string) =>
     ipcRenderer.invoke("plugins:export-builtin", id),
+  checkPluginUpdates: (): Promise<PluginUpdateCheckResult> =>
+    ipcRenderer.invoke("plugins:check-updates"),
+  updateRemotePlugins: (ids?: string[]): Promise<PluginUpdateRunResult> =>
+    ipcRenderer.invoke("plugins:update-remote", ids),
   addAccount: (x: AccountInput) => ipcRenderer.invoke("account:add", x),
   removeAccount: (id: string) => ipcRenderer.invoke("account:remove", id),
   setAccountSelection: (type: ContentType, accountIds: string[]) =>

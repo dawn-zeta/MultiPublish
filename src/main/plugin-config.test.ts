@@ -3,8 +3,10 @@ import test from "node:test";
 import {
   hasCustomLoginConfig,
   parsePluginConfig,
+  parsePluginText,
   renderTemplate,
 } from "./plugin-config.ts";
+import { BUILTIN_PLUGIN_PRESETS } from "./builtin-plugin-presets.ts";
 import type { PublishDraft } from "../shared/types";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -107,6 +109,58 @@ test("builtin override may omit publish or leave steps empty, custom plugins may
   const customNo = parsePluginConfig(customNoPublish);
   assert.equal(customNo.ok, false);
   if (!customNo.ok) assert.match(customNo.error, /缺少 publish 配置对象/);
+});
+
+test("parsePluginText 支持内置平台 v2 基础清单（空 steps 与 keywords）", () => {
+  for (const preset of BUILTIN_PLUGIN_PRESETS) {
+    const result = parsePluginText(JSON.stringify(preset));
+    assert.equal(
+      result.ok,
+      true,
+      `${preset.id} 基础清单校验失败：${result.ok ? "" : result.error}`,
+    );
+    if (!result.ok) continue;
+    const plugin = result.plugin;
+    assert.equal(plugin.schemaVersion, 2);
+    assert.equal(plugin.engine, preset.engine);
+    assert.equal(plugin.manifestV2?.id, preset.id);
+    assert.deepEqual(plugin.manifestV2?.publish.steps, []);
+    assert.deepEqual(plugin.publish.steps, []);
+    assert.deepEqual(plugin.keywords, preset.keywords);
+    assert.notEqual(plugin.keywords, preset.keywords);
+    assert.equal(
+      plugin.publish.verify?.url,
+      preset.publish.verify?.url,
+    );
+    assert.equal(
+      plugin.publish.verify?.titleTrimLength,
+      preset.publish.verify?.titleTrimLength,
+    );
+  }
+  const withSteps = structuredClone(BUILTIN_PLUGIN_PRESETS[0]);
+  withSteps.version = "2.1.0";
+  withSteps.publish.steps = [
+    { action: "wait", ms: 10 },
+    {
+      id: "submit",
+      action: "click",
+      phase: "submit",
+      selector: "button.publish",
+    },
+  ];
+  const parsed = parsePluginText(JSON.stringify(withSteps));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.plugin.schemaVersion, 2);
+    assert.equal(parsed.plugin.manifestV2?.publish.steps.length, 2);
+    assert.equal(parsed.plugin.publish.steps.length, 0);
+  }
+  const customKeywords = parsePluginText(
+    JSON.stringify({ ...withSteps, id: "my-custom" }),
+  );
+  assert.equal(customKeywords.ok, false);
+  if (!customKeywords.ok)
+    assert.match(customKeywords.error, /插件清单含有未知字段：keywords/);
 });
 
 test("hasCustomLoginConfig detects configured login fields", () => {

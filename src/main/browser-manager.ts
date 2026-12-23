@@ -10,10 +10,31 @@ import type {
 } from "../shared/types";
 import { platformMap } from "../shared/platforms";
 import { backendTitleCandidates, publishUploadTimeout } from "./publish-verification";
+import {
+  parseUploadProgressSample,
+  PublishUploadTracker,
+  type PublishReadyWaitOptions,
+  type UploadProgressSample,
+} from "./publish-upload-watchdog.ts";
 import { evaluatePluginLogin, runPluginRecipe } from "./plugin-engine";
+import { runPluginManifestV2 } from "./plugin-runtime-v2";
 import type { PlatformPluginConfig } from "./plugin-config";
 import { getConfigPlugin, getCustomLoginConfig, getBuiltinPlatformPlugin, getPlatformDefinition } from "./plugin-registry";
 import { sleep } from "./platforms/utils.ts";
+import {
+  getKeywords,
+  getKeywordSource,
+  getKeywordExactSource,
+  getKeywordRegex,
+} from "./keywords.ts";
+const kwJson = (platform: string, key: string) =>
+  JSON.stringify(getKeywords(platform, key));
+const kwLowerJson = (platform: string, key: string) =>
+  JSON.stringify(getKeywords(platform, key).map((word) => word.toLowerCase()));
+const kwSrcJson = (platform: string, key: string) =>
+  JSON.stringify(getKeywordSource(platform, key));
+const kwExactSrcJson = (platform: string, key: string) =>
+  JSON.stringify(getKeywordExactSource(platform, key));
 import {
   extractWeixinPostListTitles,
   redactWeixinDiagnostic,
@@ -55,12 +76,20 @@ const cdpWithTimeout = async <T>(
 };
 export const chromeUserAgent =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
+interface KuaishouNetworkProbeState {
+  events: string[];
+  pending: Map<
+    string,
+    { method: string; url: string; startedAt: number; status?: number }
+  >;
+}
 export class BrowserManager {
   private views = new Map<string, WebContentsView>();
   private inspectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private inspectVersions = new Map<string, number>();
   private sessionFlushes = new Map<string, Promise<void>>();
   private weixinRemoteUploadAt = new Map<number, number>();
+  private weixinUploadActivityAt = new Map<number, number>();
   private weixinUploadFailures = new Map<number, string>();
   private weixinPublishPoints = new Map<number, { x: number; y: number }>();
   private weixinPostCreateResults = new Map<
@@ -128,6 +157,338 @@ export class BrowserManager {
         found: false,
       }
     );
+  }
+  /**
+   * B站新版投稿页封面（2026-12-23 取证）：封面槽空态显示「添加封面」，点击打开
+   * 封面制作弹窗（.cover-editor），需在弹窗 .cover-upload 文件输入里写入图片
+   * （会同时写入 4:3 与 16:9 两个画布），等两个画布就绪后点「完成」，弹窗关闭
+   * 且 .cover-slot 出现 .cover-img 才算生效；否则点「立即投稿」会被平台以
+   * 「请先上传封面」拦截，任务空等到超时。
+   */
+  private async uploadBilibiliCover(
+    wc: Electron.WebContents,
+    file: string,
+    videoNodeId: number,
+  ): Promise<{ ok: boolean; mode: string; reason?: string }> {
+    type CoverState = {
+      editor: boolean;
+      editorText: string;
+      slot: boolean;
+      slotCover: boolean;
+      uploadReady: boolean;
+      uploadHasImage: boolean;
+      panel43: boolean;
+      panel169: boolean;
+      pendingCanvas: boolean;
+      submit: { text: string; disabled: boolean } | null;
+      toasts: string[];
+    };
+    const probe = async (): Promise<CoverState | null> =>
+      (await wc
+        .executeJavaScript(
+          `(() => {
+            const vis = (e) => !!e && e.getClientRects && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+            const pick = (selector) => [...document.querySelectorAll(selector)].find(vis);
+            const editor = pick(".cover-editor");
+            const slot = pick(".cover-slot");
+            const submitBtn = editor
+              ? [...editor.querySelectorAll(".cover-editor-button .button.submit, .button.submit")].find(vis)
+              : undefined;
+            const toastRe = new RegExp(${kwSrcJson("bilibili", "coverBlockedToastWords")});
+            const toasts = [...new Set(
+              [...document.querySelectorAll("div,span,p")]
+                .filter(vis)
+                .map((e) => (e.textContent || "").trim())
+                .filter((t) => t && t.length < 160 && toastRe.test(t)),
+            )].slice(-6);
+            return {
+              editor: !!editor,
+              editorText: editor ? (editor.innerText || "").replace(/\\s+/g, " ").slice(0, 200) : "",
+              slot: !!slot,
+              slotCover: !!(slot && slot.querySelector(".cover-img")),
+              uploadReady: !!(editor && [...editor.querySelectorAll(".cover-upload .upload-text, .cover-upload .upload-area")].some(vis)),
+              uploadHasImage: !!(editor && [...editor.querySelectorAll(".cover-upload .upload-area.has-image")].some(vis)),
+              panel43: !!document.querySelector("#editor_4_3"),
+              panel169: !!document.querySelector("#editor_16_9"),
+              pendingCanvas: !!(editor && editor.querySelector(".cover-editor-panel-canvas-empty, .cover-editor-panel-canvas-loading")),
+              submit: submitBtn
+                ? {
+                    text: (submitBtn.textContent || "").trim(),
+                    disabled: !!(submitBtn.classList && submitBtn.classList.contains("submit-disabled")),
+                  }
+                : null,
+              toasts,
+            };
+          })()`,
+        )
+        .catch(() => null)) as CoverState | null;
+    let state = await probe();
+    if (!state)
+      return { ok: false, mode: "probe", reason: "无法读取B站发布页状态" };
+    if (state.slotCover) return { ok: true, mode: "existing" };
+    if (!state.editor) {
+      const openedBySlot = await wc
+        .executeJavaScript(
+          `(() => {
+            const vis = (e) => !!e && e.getClientRects && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+            const slot = [...document.querySelectorAll(".cover-slot")].find(vis);
+            if (!slot) return false;
+            const target = slot.querySelector(".cover-empty") || slot.querySelector(".cover-img") || slot;
+            target.scrollIntoView({ block: "center" });
+            target.click();
+            return true;
+          })()`,
+        )
+        .catch(() => false);
+      if (!openedBySlot)
+        await this.clickButtonByText(
+          wc,
+          getKeywords("bilibili", "coverEntryButtons"),
+          false,
+          false,
+        );
+      const openDeadline = Date.now() + 10000;
+      while (Date.now() < openDeadline) {
+        await sleep(500);
+        state = await probe();
+        if (state?.editor) break;
+      }
+      await writeBrowserLog(
+        "bilibili-cover-editor-open " +
+          JSON.stringify({
+            openedBySlot: !!openedBySlot,
+            editor: !!state?.editor,
+          }),
+      );
+      if (!state?.editor) {
+        // 旧版页面兜底：直接点封面入口触发文件输入
+        const legacyUploaded = await this.uploadFileByActions(
+          wc,
+          file,
+          "image",
+          getKeywords("bilibili", "coverLegacyActions"),
+          [videoNodeId],
+          30000,
+        );
+        if (!legacyUploaded)
+          return {
+            ok: false,
+            mode: "entry",
+            reason: "打开封面制作弹窗失败（未找到 .cover-slot 与 .cover-editor）",
+          };
+        await sleep(2200);
+        await this.waitAndClickButton(
+          wc,
+          getKeywords("bilibili", "coverLegacyConfirmButtons"),
+          15000,
+          true,
+        );
+        await sleep(1000);
+        return { ok: true, mode: "legacy" };
+      }
+    }
+    const uploadDeadline = Date.now() + 8000;
+    while (Date.now() < uploadDeadline && !state?.uploadReady) {
+      await sleep(500);
+      state = await probe();
+    }
+    if (!state?.uploadReady)
+      return {
+        ok: false,
+        mode: "upload",
+        reason:
+          "封面制作弹窗未出现「上传封面」控件" +
+          (state?.editorText
+            ? "（弹窗内容：" + state.editorText.slice(0, 80) + "）"
+            : ""),
+      };
+    let fileSet = "";
+    try {
+      if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
+      await wc.debugger.sendCommand("DOM.enable").catch(() => undefined);
+      const doc = (await wc.debugger.sendCommand("DOM.getDocument", {
+        depth: 1,
+      })) as { root?: { nodeId?: number } };
+      let nodeId = 0;
+      if (doc?.root?.nodeId) {
+        const found = (await wc.debugger.sendCommand("DOM.querySelector", {
+          nodeId: doc.root.nodeId,
+          selector: '.cover-editor .cover-upload input[type="file"]',
+        })) as { nodeId?: number };
+        nodeId = Number(found?.nodeId || 0);
+      }
+      if (nodeId) {
+        await wc.debugger.sendCommand("DOM.setFileInputFiles", {
+          nodeId,
+          files: [file],
+        });
+        fileSet = "input-query";
+      }
+    } catch (error) {
+      await writeBrowserLog(
+        "bilibili-cover-input-error " + String(error).slice(0, 300),
+      );
+    }
+    if (!fileSet) {
+      try {
+        await this.chooseFileFromButton(
+          wc,
+          getKeywords("bilibili", "coverUploadButtons"),
+          file,
+          {
+            insideDialog: true,
+          },
+        );
+        fileSet = "chooser";
+      } catch (error) {
+        return {
+          ok: false,
+          mode: "upload",
+          reason:
+            "设置封面文件失败：" +
+            String(
+              error instanceof Error ? error.message : error,
+            ).slice(0, 200),
+        };
+      }
+    }
+    await writeBrowserLog("bilibili-cover-file-set " + fileSet);
+    const seenToasts = new Set<string>();
+    const canvasDeadline = Date.now() + 25000;
+    state = await probe();
+    while (
+      Date.now() < canvasDeadline &&
+      state?.editor &&
+      !(state.panel43 && state.panel169 && !state.pendingCanvas)
+    ) {
+      state.toasts.forEach((t) => seenToasts.add(t));
+      await sleep(600);
+      state = await probe();
+    }
+    state?.toasts.forEach((t) => seenToasts.add(t));
+    // 双画布出现后，uploadHasImage 还依赖 isBothEditorsReady 设置 activeEditor
+    const activeDeadline = Date.now() + 8000;
+    while (
+      Date.now() < activeDeadline &&
+      state?.editor &&
+      !state.uploadHasImage
+    ) {
+      await sleep(500);
+      state = await probe();
+      state?.toasts.forEach((t) => seenToasts.add(t));
+    }
+    await writeBrowserLog(
+      "bilibili-cover-editor-state " +
+        JSON.stringify({
+          fileSet,
+          editor: !!state?.editor,
+          uploadHasImage: !!state?.uploadHasImage,
+          panel43: !!state?.panel43,
+          panel169: !!state?.panel169,
+          pendingCanvas: !!state?.pendingCanvas,
+          submit: state?.submit || null,
+          toasts: [...seenToasts],
+        }),
+    );
+    if (!state?.editor)
+      return {
+        ok: false,
+        mode: "editor",
+        reason: "选择封面图片后封面制作弹窗消失",
+      };
+    if (!state.panel43 || !state.panel169 || state.pendingCanvas) {
+      return {
+        ok: false,
+        mode: "editor",
+        reason:
+          "封面编辑器未就绪（4:3画布=" +
+          (state.panel43 ? "有" : "无") +
+          "，16:9画布=" +
+          (state.panel169 ? "有" : "无") +
+          "）" +
+          (seenToasts.size
+            ? "；页面提示：" + [...seenToasts].slice(-3).join(" / ")
+            : ""),
+      };
+    }
+    await sleep(1500);
+    let doneClicks = 0;
+    let lastDoneClickAt = 0;
+    const finishDeadline = Date.now() + 45000;
+    while (Date.now() < finishDeadline) {
+      state = await probe();
+      state?.toasts.forEach((t) => seenToasts.add(t));
+      if (!state?.editor) break;
+      if (await this.clickButtonByText(wc, getKeywords("bilibili", "coverSyncConfirmButtons"), false, false)) {
+        await writeBrowserLog("bilibili-cover-sync-confirmed");
+        await sleep(1500);
+        continue;
+      }
+      const doneWords = getKeywords("bilibili", "coverEditorDoneButtons");
+      if (
+        state.submit &&
+        !state.submit.disabled &&
+        doneWords.includes(state.submit.text) &&
+        doneClicks < 3 &&
+        Date.now() - lastDoneClickAt >= 8000
+      ) {
+        const doneWordsJson = JSON.stringify(doneWords);
+        const doneClicked = await wc
+          .executeJavaScript(
+            `(() => {
+              const doneWords = ${doneWordsJson};
+              const vis = (e) => !!e && e.getClientRects && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+              const editor = [...document.querySelectorAll(".cover-editor")].find(vis);
+              if (!editor) return false;
+              const btn = [...editor.querySelectorAll(".cover-editor-button .button.submit, .button.submit")]
+                .find((e) => vis(e) && doneWords.includes((e.textContent || "").trim()));
+              if (!btn || (btn.classList && btn.classList.contains("submit-disabled"))) return false;
+              btn.click();
+              return true;
+            })()`,
+          )
+          .catch(() => false);
+        if (doneClicked) {
+          doneClicks++;
+          lastDoneClickAt = Date.now();
+          await writeBrowserLog(
+            "bilibili-cover-editor-complete-click " + doneClicks,
+          );
+        }
+      }
+      await sleep(1200);
+    }
+    for (let round = 0; round < 10; round++) {
+      state = await probe();
+      if (!state?.editor && state?.slotCover) break;
+      await sleep(500);
+    }
+    if (!state?.editor && state?.slotCover)
+      return { ok: true, mode: "editor" };
+    const toastText = seenToasts.size
+      ? "；页面提示：" + [...seenToasts].slice(-3).join(" / ")
+      : "";
+    if (!state?.editor)
+      return {
+        ok: false,
+        mode: "editor",
+        reason: "封面制作弹窗已关闭，但封面槽未出现封面图" + toastText,
+      };
+    if (!doneClicks)
+      return {
+        ok: false,
+        mode: "editor",
+        reason:
+          "封面制作弹窗未找到可点击的「完成」按钮（提交按钮：" +
+          JSON.stringify(state.submit) +
+          "）" +
+          toastText,
+      };
+    return {
+      ok: false,
+      mode: "editor",
+      reason: "已点击「完成」但封面未生效" + toastText,
+    };
   }
   private async flushAccountSession(accountId: string, reason: string) {
     const existing = this.sessionFlushes.get(accountId);
@@ -299,8 +660,10 @@ export class BrowserManager {
     // 在一段时间内补几次检测，保证登录态徽标能及时翻转。
     for (const delay of [2000, 5000, 12000, 25000, 45000])
       setTimeout(() => {
+        const wc = view?.webContents;
         if (
-          view!.webContents.isDestroyed() ||
+          !wc ||
+          wc.isDestroyed() ||
           this.win.isDestroyed() ||
           !this.win.contentView.children.includes(view!)
         )
@@ -425,6 +788,11 @@ export class BrowserManager {
     let xhsNetworkListener:
       | ((_event: Electron.Event, method: string, params: any) => void)
       | undefined;
+    let kuaishouNetworkListener:
+      | ((_event: Electron.Event, method: string, params: any) => void)
+      | undefined;
+    let kuaishouProbeState: KuaishouNetworkProbeState | undefined;
+    let kuaishouNetSummaryLogged = false;
     try {
       await progress(
         "opening",
@@ -473,6 +841,7 @@ export class BrowserManager {
       await loadPublishPage();
       if (account.platform === "weixin") {
         this.weixinRemoteUploadAt.delete(wc.id);
+        this.weixinUploadActivityAt.delete(wc.id);
         this.weixinUploadFailures.delete(wc.id);
         this.weixinPublishPoints.delete(wc.id);
         this.weixinPostCreateRequested.delete(wc.id);
@@ -527,6 +896,8 @@ export class BrowserManager {
             const requestMethod = String(request.method || "");
             const url = String(request.url || "");
             const postData = String(request.postData || "");
+            if (/\/uploadpartdfs(?:\?|$)/.test(url))
+              this.weixinUploadActivityAt.set(wc.id, Date.now());
             if (/\/post\/post_create(?:\?|$)/.test(url))
               this.weixinPostCreateRequested.add(wc.id);
             if (/UploadFileSuccess/.test(postData) && /videoFileType/.test(postData)) {
@@ -643,6 +1014,8 @@ export class BrowserManager {
                 .catch(() => undefined);
           } else if (method === "Network.loadingFinished") {
             const request = weixinDiagnosticRequests.get(String(params.requestId));
+            if (request && /\/uploadpartdfs(?:\?|$)/.test(request.url))
+              this.weixinUploadActivityAt.set(wc.id, Date.now());
             if (request && /\/post\/post_list(?:\?|$)/.test(request.url))
               void wc.debugger
                 .sendCommand("Network.getResponseBody", {
@@ -704,6 +1077,15 @@ export class BrowserManager {
           "xiaohongshu",
         );
       }
+      if (account.platform === "kuaishou") {
+        // 快手上传链路取证：2026-12-23 实证任务卡在 0%「上传中」直至超时，
+        // 记录上传前置/分片/身份验证请求的成败与挂起项，便于定位根因
+        const probe = await this.installKuaishouNetworkProbe(wc);
+        if (probe) {
+          kuaishouNetworkListener = probe.listener;
+          kuaishouProbeState = probe.state;
+        }
+      }
       if (
         (account.platform === "weixin" || account.platform === "bilibili") &&
         process.env.MULTIPUBLISH_PUBLISH_SELF_TEST_DRAFT_ID === draft.id
@@ -740,13 +1122,17 @@ export class BrowserManager {
         );
         const hasStaleDraft = await wc
           .executeJavaScript(
-            "/本地浏览器存在.*未提交/.test(document.body?.innerText||'')",
+            "(()=>{const a=" +
+              kwJson("bilibili", "staleDraftPromptWords") +
+              ";const b=" +
+              kwJson("bilibili", "staleDraftConfirmWords") +
+              ";const t=document.body?.innerText||'';return a.some(w=>t.includes(w))&&b.some(w=>t.includes(w))})()",
           )
           .catch(() => false);
         if (hasStaleDraft) {
           const discarded = await this.waitAndClickButton(
             wc,
-            ["不用了", "放弃草稿", "重新投稿"],
+            getKeywords("bilibili", "staleDraftDismissButtons"),
             12000,
             false,
           );
@@ -830,7 +1216,9 @@ export class BrowserManager {
             }
             const broken = await wc
               .executeJavaScript(
-                "/应用加载失败，请刷新重试|页面加载失败|加载失败，请重试/.test(document.body?.innerText||'')",
+                "(()=>{const kw=" +
+                  kwJson(account.platform, "spaLoadFailedWords") +
+                  ";const t=document.body?.innerText||'';return kw.some(w=>t.includes(w))})()",
               )
               .catch(() => false);
             if (broken) spaBrokenSeen = true;
@@ -924,6 +1312,20 @@ export class BrowserManager {
             inputs[0];
           if (!videoInput) throw new Error("Video upload control not found");
           videoNodeId = videoInput.nodeId;
+          if (account.platform === "kuaishou") {
+            // 快手上传器会把 getPreInfo 返回的 uploadToken/endpoints 按文件内容
+            // 缓存到 localStorage（ks_uploader.metadata.*，7 天有效）。上次失败
+            // 残留的旧令牌/域名会让再次上传卡在 0%，选文件前先清掉
+            const cleared = (await wc
+              .executeJavaScript(
+                "(()=>{try{const keys=[];for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i)||'';if(/^ks_uploader\\.metadata/.test(k))keys.push(k)}keys.forEach(k=>localStorage.removeItem(k));return JSON.stringify({cleared:keys.length})}catch(error){return JSON.stringify({error:String(error)})}})()",
+              )
+              .catch((error) => "诊断失败：" + String(error))) as string;
+            void writeBrowserLog(
+              "kuaishou-uploader-cache-cleared " +
+                String(cleared).slice(0, 500),
+            );
+          }
           await this.setFileInput(wc, videoNodeId, [draft.mediaPaths[0]]);
         }
       }
@@ -939,7 +1341,23 @@ export class BrowserManager {
         let uploadFinished = false;
         while (Date.now() < uploadDeadline) {
           const uploadState = await wc.executeJavaScript(
-            "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const fields=[...document.querySelectorAll('input,textarea,[contenteditable=true]')].filter(visible);const title=fields.find(e=>/标题|稿件标题|视频标题/.test(e.getAttribute('placeholder')||''));const declaration=fields.find(e=>/创建声明|创作声明|自制声明/.test(e.getAttribute('placeholder')||''));const anchors=[title,declaration,fields.find(e=>/立即投稿|投稿类型/.test(e.parentElement?.innerText||''))].filter(Boolean);const root=anchors[0]?.closest('form,[class*=upload],[class*=投稿],[class*=editor]')||anchors[0]?.parentElement;const text=(root?.innerText||anchors.map(e=>e?.parentElement?.innerText||'').join('\\n')||'').slice(0,12000);const failed=/上传失败|转码失败|无视频流信息/.test(text);const editorReady=!!title||!!declaration||/立即投稿|投稿类型|自制声明|视频封面|添加标签/.test(text);const completed=!failed&&(editorReady||/上传完成|已上传|视频预览/.test(text));const uploading=!completed&&/上传中|剩余时间|当前速度|上传进度/.test(text);const landing=/点击上传或将视频拖拽到此区域/.test((document.body?.innerText||''))&&!editorReady;return{completed,uploading,failed,landing,text}})()",
+            "(()=>{const titleKw=" +
+              kwJson("bilibili", "titleHints") +
+              ";const declKw=" +
+              kwJson("bilibili", "declarationPlaceholders") +
+              ";const anchorKw=" +
+              kwJson("bilibili", "uploadAnchorWords") +
+              ";const failedKw=" +
+              kwJson("bilibili", "uploadFailedWords") +
+              ";const editorKw=" +
+              kwJson("bilibili", "uploadPollEditorWords") +
+              ";const doneKw=" +
+              kwJson("bilibili", "uploadPollDoneWords") +
+              ";const uploadingKw=" +
+              kwJson("bilibili", "uploadPollingWords") +
+              ";const landingKw=" +
+              kwJson("bilibili", "uploadLandingWords") +
+              ";const visible=e=>!!e&&e.offsetParent!==null;const fields=[...document.querySelectorAll('input,textarea,[contenteditable=true]')].filter(visible);const title=fields.find(e=>titleKw.some(w=>(e.getAttribute('placeholder')||'').includes(w)));const declaration=fields.find(e=>declKw.some(w=>(e.getAttribute('placeholder')||'').includes(w)));const anchors=[title,declaration,fields.find(e=>anchorKw.some(w=>(e.parentElement?.innerText||'').includes(w)))].filter(Boolean);const root=anchors[0]?.closest('form,[class*=upload],[class*=投稿],[class*=editor]')||anchors[0]?.parentElement;const text=(root?.innerText||anchors.map(e=>e?.parentElement?.innerText||'').join('\\n')||'').slice(0,12000);const failed=failedKw.some(w=>text.includes(w));const editorReady=!!title||!!declaration||editorKw.some(w=>text.includes(w));const completed=!failed&&(editorReady||doneKw.some(w=>text.includes(w)));const uploading=!completed&&uploadingKw.some(w=>text.includes(w));const landing=landingKw.some(w=>(document.body?.innerText||'').includes(w))&&!editorReady;return{completed,uploading,failed,landing,text}})()",
           );
           if (uploadState.failed) throw new Error("B站平台返回视频上传失败");
           // Only positive completion evidence counts. The old
@@ -974,7 +1392,10 @@ export class BrowserManager {
         // The declaration control is mounted lazily after the editor settles.
         // Open its visible label first so the input exists before scanning the
         // flattened CDP document.
-        await this.clickSmallestByText(wc, "含AI生成内容").catch(() => false);
+        await this.clickSmallestByText(
+          wc,
+          getKeywords("bilibili", "declarationOptions"),
+        ).catch(() => false);
         await sleep(1200);
         if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
         await wc.debugger.sendCommand("DOM.enable");
@@ -1025,8 +1446,10 @@ export class BrowserManager {
             await sleep(800);
           }
         }
-        const declarationPlaceholder =
-          "\u8bf7\u9009\u62e9\u7b26\u5408\u60a8\u89c6\u9891\u5185\u5bb9\u7684\u521b\u4f5c\u58f0\u660e";
+        const declarationPlaceholders = getKeywords(
+          "bilibili",
+          "declarationInputPlaceholders",
+        );
         let declarationDom = await wc.debugger.sendCommand(
           "DOM.getFlattenedDocument",
           { depth: -1, pierce: true },
@@ -1058,7 +1481,8 @@ export class BrowserManager {
           const values = new Map<string, string>();
           for (let index = 0; index < attrs.length; index += 2)
             values.set(attrs[index], attrs[index + 1] || "");
-          if (values.get("placeholder") !== declarationPlaceholder) continue;
+          if (!declarationPlaceholders.includes(values.get("placeholder") || ""))
+            continue;
           let hidden = false,
             current: typeof node | undefined = node;
           for (
@@ -1171,9 +1595,10 @@ export class BrowserManager {
           clickCount: 1,
         });
         await sleep(900);
+        const declarationOptions = getKeywords("bilibili", "declarationOptions");
         let declarationClick = await this.clickSmallestByText(
           wc,
-          "\u542bAI\u751f\u6210\u5185\u5bb9",
+          declarationOptions[0],
         );
         await sleep(900);
         const declarationResolved = await wc.debugger.sendCommand(
@@ -1195,7 +1620,7 @@ export class BrowserManager {
         if (!declarationValue) {
           declarationClick = await this.clickButtonByText(
             wc,
-            ["含AI生成内容"],
+            [declarationOptions[0]],
             false,
           );
           await sleep(1000);
@@ -1206,7 +1631,8 @@ export class BrowserManager {
           for (const node of refreshed.nodes as typeof declarationAll) {
             if (node.nodeName !== "INPUT") continue;
             const attrs = node.attributes || [];
-            if (!attrs.includes(declarationPlaceholder)) continue;
+            if (!attrs.some((attr) => declarationPlaceholders.includes(attr)))
+              continue;
             const resolved = await wc.debugger.sendCommand("DOM.resolveNode", {
               backendNodeId: node.backendNodeId || node.nodeId,
             });
@@ -1266,35 +1692,21 @@ export class BrowserManager {
         });
         await sleep(800);
         if (draft.coverPath) {
-          const coverUploaded = await this.uploadFileByActions(
+          const cover = await this.uploadBilibiliCover(
             wc,
             draft.coverPath,
-            "image",
-            [
-              "添加主封面",
-              "封面设置",
-              "更换封面",
-              "上传封面",
-              "本地上传",
-              "点击上传",
-            ],
-            [videoNodeId],
-            45000,
+            videoNodeId,
           );
-          if (!coverUploaded)
+          if (!cover.ok) {
             await writeBrowserLog(
-              "bilibili cover upload unavailable; continuing with platform default",
+              "bilibili-cover-failed " +
+                JSON.stringify({ mode: cover.mode, reason: cover.reason }),
             );
-          else {
-            await sleep(2200);
-            await this.waitAndClickButton(
-              wc,
-              ["确定", "保存", "完成", "应用"],
-              15000,
-              true,
+            throw new Error(
+              "B站封面上传失败：" + (cover.reason || "未知原因"),
             );
-            await sleep(1000);
           }
+          await writeBrowserLog("bilibili-cover-uploaded mode=" + cover.mode);
         }
       }
       if (account.platform === "douyin") {
@@ -1349,13 +1761,16 @@ export class BrowserManager {
           backendNodeId: number;
           area: number;
         }>;
+        const douyinTitleHints = getKeywords("douyin", "douyinTitleHints");
         for (const node of douyinNodes) {
           const attrs = readAttrs(node);
           const geometry = await visibleArea(node);
           if (!geometry || geometry.area < 100) continue;
           if (
             node.nodeName === "INPUT" &&
-            /\u4f5c\u54c1\u6807\u9898/.test(attrs.get("placeholder") || "")
+            douyinTitleHints.some((word) =>
+              (attrs.get("placeholder") || "").includes(word),
+            )
           )
             titleCandidates.push(geometry);
           if (attrs.get("contenteditable") === "true")
@@ -1425,7 +1840,9 @@ export class BrowserManager {
         await typeInto(titleCandidates[0].backendNodeId, douyinExpectedTitle);
         await typeInto(editorCandidates[0].backendNodeId, draft.description);
         const douyinFilled = await wc.executeJavaScript(
-          "(()=>{const title=[...document.querySelectorAll('input')].find(e=>/作品标题/.test(e.placeholder||''));const editor=[...document.querySelectorAll('[contenteditable=true]')].find(e=>e.offsetParent!==null);return{title:title?.value||'',description:editor?.textContent||''}})()",
+          "(()=>{const hints=" +
+            kwJson("douyin", "douyinTitleHints") +
+            ";const title=[...document.querySelectorAll('input')].find(e=>hints.some(w=>(e.placeholder||'').includes(w)));const editor=[...document.querySelectorAll('[contenteditable=true]')].find(e=>e.offsetParent!==null);return{title:title?.value||'',description:editor?.textContent||''}})()",
         );
         if (
           douyinFilled.title !== douyinExpectedTitle ||
@@ -1462,17 +1879,34 @@ export class BrowserManager {
         await sleep(2000);
       }
       if (account.platform === "toutiao") {
-        await this.clickButtonByText(wc, ["我知道了", "知道了"]);
+        await this.clickButtonByText(
+          wc,
+          getKeywords("toutiao", "coverDialogConfirmWords"),
+        );
         await sleep(800);
       }
       if (account.platform === "toutiao") {
         await progress("uploading", "头条视频上传中，等待上传完成");
+        const toutiaoUploadTracker = new PublishUploadTracker({
+          platform: "toutiao",
+          baseTimeoutMs: 600000,
+          fileSizeBytes: videoStat.size,
+        });
         const toutiaoVideoReady = await this.waitForPublishReady(
           wc,
           "toutiao",
           600000,
+          {
+            tracker: toutiaoUploadTracker,
+            onNotice: (status, message) => progress(status, message),
+          },
         );
-        if (!toutiaoVideoReady) throw new Error("头条视频上传完成超时");
+        if (!toutiaoVideoReady)
+          throw new Error(
+            "头条视频上传完成超时（" +
+              toutiaoUploadTracker.failureDetail() +
+              "）",
+          );
         // Toutiao replaces the form after video processing completes. Re-apply
         // the title after that rerender so the final publish request does not
         // restore the original over-30-character draft title.
@@ -1509,7 +1943,7 @@ export class BrowserManager {
               .catch(() => false)) ||
             (await this.clickButtonByText(
               wc,
-              ["上传封面", "设置封面", "更换封面", "选择封面", "编辑封面", "视频封面"],
+              getKeywords("toutiao", "coverEntryWords"),
               false,
               false,
             ));
@@ -1541,7 +1975,9 @@ export class BrowserManager {
               for (let wait = 0; wait < 25; wait++) {
                 const parsing = await wc
                   .executeJavaScript(
-                    "/解析中/.test(document.body?.innerText||'')",
+                    "(()=>{const re=new RegExp(" +
+                      kwSrcJson("toutiao", "coverParseWords") +
+                      ");return re.test(document.body?.innerText||'')})()",
                   )
                   .catch(() => false);
                 if (!parsing) return true;
@@ -1589,7 +2025,7 @@ export class BrowserManager {
               if (draft.coverPath && !coverForceFail) {
                 const localTab = await this.clickButtonByText(
                   wc,
-                  ["本地上传"],
+                  getKeywords("toutiao", "coverLocalTabWords"),
                   false,
                   false,
                 );
@@ -1646,7 +2082,7 @@ export class BrowserManager {
                       // 弹窗又关掉，chooser 永远不弹，封面链路全灭
                       await this.chooseFileFromButton(
                         wc,
-                        ["点击上传", "上传图片", "上传封面", "选择图片", "本地上传"],
+                        getKeywords("toutiao", "coverLocalChooserButtons"),
                         draft.coverPath,
                         { insideDialog: true },
                       );
@@ -1657,7 +2093,9 @@ export class BrowserManager {
                       await sleep(1500);
                       const chooserApplied = await wc
                         .executeJavaScript(
-                          "/裁剪完成|完成后无法继续编辑|更换封面|重新上传封面/.test(document.body?.innerText||'')",
+                          "(()=>{const re=new RegExp(" +
+                            kwSrcJson("toutiao", "coverAppliedWords") +
+                            ");return re.test(document.body?.innerText||'')})()",
                         )
                         .catch(() => false);
                       await writeBrowserLog(
@@ -1698,14 +2136,16 @@ export class BrowserManager {
                 // （2026-11-07 chooser 修复后自测实证）
                 const closed = await this.clickButtonByText(
                   wc,
-                  ["取消", "关闭"],
+                  getKeywords("toutiao", "coverCancelWords"),
                   false,
                   false,
                 );
                 if (!closed)
                   await wc
                     .executeJavaScript(
-                      "(()=>{const e=[...document.querySelectorAll('[class*=close],[class*=Close],[aria-label*=关闭]')].filter(e=>e.getClientRects?.().length>0)[0];if(!e)return false;e.click();return true})()",
+                      "(()=>{const cancelWords=" +
+                        kwJson("toutiao", "coverCancelWords") +
+                        ";const e=[...document.querySelectorAll('[class*=close],[class*=Close],[aria-label]')].filter(e=>e.getClientRects?.().length>0).find(e=>/close/i.test(String(e.className||''))||cancelWords.some(w=>(e.getAttribute('aria-label')||'').includes(w)));if(!e)return false;e.click();return true})()",
                     )
                     .catch(() => false);
                 await sleep(2500);
@@ -1737,7 +2177,7 @@ export class BrowserManager {
             } else {
             const frameNext = await this.clickButtonByText(
               wc,
-              ["下一步"],
+              getKeywords("toutiao", "coverNextWords"),
               true,
               true,
             );
@@ -1754,13 +2194,17 @@ export class BrowserManager {
                 await sleep(3000);
                 const confirmVisible = await wc
                   .executeJavaScript(
-                    "/裁剪完成|完成后无法继续编辑|(^|\\n)(完成|确定|保存)(\\n|$)/.test(document.body?.innerText||'')",
+                    "(()=>{const applied=" +
+                      kwJson("toutiao", "coverAppliedWords") +
+                      ";const confirms=" +
+                      kwJson("toutiao", "coverConfirmWords") +
+                      ";const t=document.body?.innerText||'';return applied.some(w=>t.includes(w))||t.split(/\\r?\\n/).some(line=>confirms.includes(line.trim()))})()",
                   )
                   .catch(() => false);
                 if (confirmVisible) break;
                 const nextAgain = await this.clickButtonByText(
                   wc,
-                  ["下一步"],
+                  getKeywords("toutiao", "coverNextWords"),
                   true,
                   true,
                 );
@@ -1771,14 +2215,16 @@ export class BrowserManager {
             } else {
               const localUploadOpened = await this.clickButtonByText(
                 wc,
-                ["本地上传", "本地上传图片", "上传图片", "从本地选择", "选择本地图片"],
+                getKeywords("toutiao", "coverLocalActionWords"),
                 false,
                 false,
               );
               if (!localUploadOpened) {
                 const semanticOpened = await wc
                   .executeJavaScript(
-                    "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const nodes=all(document).filter(visible);const target=nodes.filter(e=>{const s=((e.textContent||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')).trim();return /本地|图片|上传|选择/.test(s)&&e.children.length<8}).sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height})[0];if(!target)return false;target.click();return true})()",
+                    "(()=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const re=new RegExp(" +
+                      kwSrcJson("toutiao", "coverLocalSemanticWords") +
+                      ");const nodes=all(document).filter(visible);const target=nodes.filter(e=>{const s=((e.textContent||'')+' '+(e.getAttribute('aria-label')||'')+' '+(e.getAttribute('title')||'')).trim();return re.test(s)&&e.children.length<8}).sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height})[0];if(!target)return false;target.click();return true})()",
                   )
                   .catch(() => false);
                 if (!semanticOpened)
@@ -1803,18 +2249,23 @@ export class BrowserManager {
             else if (!localCoverPreSet)
               await this.chooseFileFromButton(
                 wc,
-                ["本地上传", "本地上传图片", "点击上传", "上传图片", "从本地选择"],
+                getKeywords("toutiao", "coverLocalChooseWords"),
                 draft.coverPath,
               );
             await sleep(1800);
-            await this.clickButtonByText(wc, ["下一步"], true, true);
+            await this.clickButtonByText(
+              wc,
+              getKeywords("toutiao", "coverNextWords"),
+              true,
+              true,
+            );
             await sleep(1000);
           }
           let editorConfirmed = coverForceFail
             ? false
             : await this.clickButtonByText(
                 wc,
-                ["裁剪完成", "完成", "确定", "保存"],
+                getKeywords("toutiao", "coverConfirmWords"),
                 true,
                 true,
               );
@@ -1822,7 +2273,10 @@ export class BrowserManager {
             await sleep(1200);
             editorConfirmed = await this.clickButtonByText(
               wc,
-              ["完成", "确定", "保存", "裁剪完成"],
+              (() => {
+                const words = getKeywords("toutiao", "coverConfirmWords");
+                return words.length > 1 ? [...words.slice(1), words[0]] : words;
+              })(),
               true,
               true,
             );
@@ -1831,13 +2285,15 @@ export class BrowserManager {
           await sleep(1000);
           const finalConfirmVisible = await wc
             .executeJavaScript(
-              "/完成后无法继续编辑/.test(document.body?.innerText||'')",
+              "(()=>{const re=new RegExp(" +
+                kwSrcJson("toutiao", "coverPendingConfirmWords") +
+                ");return re.test(document.body?.innerText||'')})()",
             )
             .catch(() => false);
           if (finalConfirmVisible) {
             const finalConfirmed = await this.clickButtonByText(
               wc,
-              ["确定"],
+              getKeywords("toutiao", "coverFinalConfirmWords"),
               false,
               true,
             );
@@ -1849,14 +2305,29 @@ export class BrowserManager {
             await sleep(1000);
             const confirmStillVisible = await wc
               .executeJavaScript(
-                "/完成后无法继续编辑/.test(document.body?.innerText||'')",
+                "(()=>{const re=new RegExp(" +
+                  kwSrcJson("toutiao", "coverPendingConfirmWords") +
+                  ");return re.test(document.body?.innerText||'')})()",
               )
               .catch(() => false);
             if (confirmStillVisible)
-              await this.clickButtonByText(wc, ["确定"], false, true);
+              await this.clickButtonByText(
+                wc,
+                getKeywords("toutiao", "coverFinalConfirmWords"),
+                false,
+                true,
+              );
             coverReady = await wc
               .executeJavaScript(
-                "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const pageText=document.body?.innerText||'';if(/封面编辑|完成后无法继续编辑/.test(pageText))return false;const labels=[...document.querySelectorAll('div,span,label')].filter(e=>visible(e)&&(e.textContent||'').trim()==='封面');for(const label of labels){let root=label.parentElement;for(let depth=0;root&&depth<7;depth++,root=root.parentElement){const text=(root.textContent||'').trim();if(!/清晰美观的封面|上传封面/.test(text))continue;const visual=[...root.querySelectorAll('img,canvas')].some(visible)||[...root.querySelectorAll('*')].some(e=>visible(e)&&getComputedStyle(e).backgroundImage!=='none');if(visual||/重新上传封面|更换封面/.test(text))return true}}return false})()",
+                "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const pageText=document.body?.innerText||'';if(new RegExp(" +
+                  kwSrcJson("toutiao", "coverEditingWords") +
+                  ").test(pageText))return false;const fieldLabels=" +
+                  kwJson("toutiao", "coverFieldLabelWords") +
+                  ";const promptRe=new RegExp(" +
+                  kwSrcJson("toutiao", "coverPromptWords") +
+                  ");const appliedRe=new RegExp(" +
+                  kwSrcJson("toutiao", "coverAppliedWords") +
+                  ");const labels=[...document.querySelectorAll('div,span,label')].filter(e=>visible(e)&&fieldLabels.includes((e.textContent||'').trim()));for(const label of labels){let root=label.parentElement;for(let depth=0;root&&depth<7;depth++,root=root.parentElement){const text=(root.textContent||'').trim();if(!promptRe.test(text))continue;const visual=[...root.querySelectorAll('img,canvas')].some(visible)||[...root.querySelectorAll('*')].some(e=>visible(e)&&getComputedStyle(e).backgroundImage!=='none');if(visual||appliedRe.test(text))return true}}return false})()",
               )
               .catch(() => false);
             if (coverReady) break;
@@ -1900,14 +2371,24 @@ export class BrowserManager {
             // 关掉封面弹窗，避免遮罩挡住发布按钮（2026-11-07 Ripple
             // 批次实证：只点"取消/关闭"后弹窗可能仍在，发布点击打在
             // 遮罩上、无 toast、后台无新作品）。多级兜底 + 回读验证
-            await this.clickButtonByText(wc, ["取消", "关闭"], false, false);
+            await this.clickButtonByText(
+              wc,
+              getKeywords("toutiao", "coverCancelWords"),
+              false,
+              false,
+            );
             await wc
               .executeJavaScript(
-                "(()=>{const e=[...document.querySelectorAll('[class*=close],[class*=Close],[aria-label*=关闭]')].filter(e=>e.getClientRects?.().length>0)[0];if(!e)return false;e.click();return true})()",
+                "(()=>{const cancelWords=" +
+                  kwJson("toutiao", "coverCancelWords") +
+                  ";const e=[...document.querySelectorAll('[class*=close],[class*=Close],[aria-label]')].filter(e=>e.getClientRects?.().length>0).find(e=>/close/i.test(String(e.className||''))||cancelWords.some(w=>(e.getAttribute('aria-label')||'').includes(w)));if(!e)return false;e.click();return true})()",
               )
               .catch(() => false);
             await sleep(800);
-            const modalText = "(/封面截取|完成后无法继续编辑/.test(document.body?.innerText||''))";
+            const modalText =
+              "(()=>{const re=new RegExp(" +
+              kwSrcJson("toutiao", "coverModalWords") +
+              ");return re.test(document.body?.innerText||'')})()";
             let modalOpen = (await wc
               .executeJavaScript(modalText)
               .catch(() => false)) as boolean;
@@ -1930,7 +2411,9 @@ export class BrowserManager {
               if (modalOpen)
                 await wc
                   .executeJavaScript(
-                    "(()=>{const d=[...document.querySelectorAll('[class*=modal],[class*=Modal],[role=dialog]')].filter(e=>e.getClientRects?.().length>0&&/封面截取|本地上传/.test(e.innerText||''));for(const e of d)e.style.display='none';return d.length})()",
+                    "(()=>{const re=new RegExp(" +
+                      kwSrcJson("toutiao", "coverModalLocalWords") +
+                      ");const d=[...document.querySelectorAll('[class*=modal],[class*=Modal],[role=dialog]')].filter(e=>e.getClientRects?.().length>0&&re.test(e.innerText||''));for(const e of d)e.style.display='none';return d.length})()",
                   )
                   .catch(() => 0);
             }
@@ -1950,7 +2433,10 @@ export class BrowserManager {
         } else {
           const nearbyCover =
             account.platform === "douyin"
-              ? await this.findFileInputNearText(wc, "\u9009\u62e9\u5c01\u9762")
+              ? await this.findFileInputNearText(
+                  wc,
+                  getKeywords("douyin", "coverPickTexts"),
+                )
               : undefined;
           const refreshed = await this.getFileInputs(wc);
           const coverInput =
@@ -1965,7 +2451,7 @@ export class BrowserManager {
               wc,
               draft.coverPath,
               "image",
-              ["选择封面", "上传封面", "本地上传", "点击上传"],
+              getKeywords("douyin", "coverChooseActions"),
               [videoNodeId],
               30000,
             );
@@ -2002,27 +2488,51 @@ export class BrowserManager {
       }
       await progress("uploading", "视频上传中，等待平台处理");
       const publishTimeout = publishUploadTimeout(account.platform);
+      const uploadTracker = new PublishUploadTracker({
+        platform: account.platform,
+        baseTimeoutMs: publishTimeout,
+        fileSizeBytes: videoStat.size,
+      });
+      const waitOptions: PublishReadyWaitOptions = {
+        tracker: uploadTracker,
+        onNotice: (status, message) => progress(status, message),
+      };
       let ready = false;
       if (account.platform === "weixin") {
         for (let attempt = 1; attempt <= 3 && !ready; attempt++) {
+          let retryReason: "connection" | "stalled" | null = null;
           try {
             ready = await this.waitForPublishReady(
               wc,
               account.platform,
               publishTimeout,
+              waitOptions,
             );
+            if (
+              !ready &&
+              attempt < 3 &&
+              uploadTracker.latest?.reason === "stalled"
+            )
+              retryReason = "stalled";
           } catch (error) {
             if (
               attempt >= 3 ||
               !/视频号视频分片上传连接失败/.test(String(error))
             )
               throw error;
+            retryReason = "connection";
+          }
+          if (!ready && retryReason) {
             await progress(
               "uploading",
-              `视频号上传连接失败，正在自动重试（${attempt}/2）`,
+              retryReason === "stalled"
+                ? `视频号上传停滞，正在自动重试（${attempt}/2）`
+                : `视频号上传连接失败，正在自动重试（${attempt}/2）`,
             );
             this.weixinUploadFailures.delete(wc.id);
             this.weixinRemoteUploadAt.delete(wc.id);
+            this.weixinUploadActivityAt.delete(wc.id);
+            uploadTracker.markRetry();
             const retryInputs = await this.waitForFileInputs(wc, 20000);
             const retryInput =
               retryInputs.find((input) => /video/i.test(input.accept)) ||
@@ -2033,12 +2543,17 @@ export class BrowserManager {
           }
         }
       } else if (builtin.waitForPublishReady) {
-        ready = await builtin.waitForPublishReady(wc, publishTimeout);
+        ready = await builtin.waitForPublishReady(
+          wc,
+          publishTimeout,
+          waitOptions,
+        );
       } else {
         ready = await this.waitForPublishReady(
           wc,
           account.platform,
           publishTimeout,
+          waitOptions,
         );
       }
       if (!ready) {
@@ -2051,13 +2566,51 @@ export class BrowserManager {
                 .catch((error) => "诊断失败：" + String(error))
             : "";
         // 小红书/其他平台失败时同样落盘页面快照：没有证据就无法区分
-        // "视频没处理完"还是"平台改版/校验弹窗"
+        // "视频没处理完"还是"平台改版/校验弹窗"。按钮同时收集 div/span：
+        // 快手等平台按钮不是 <button>，旧快照只有空文本无法定位
+        const progressProbeWords = JSON.stringify([
+          ...new Set([
+            ...getKeywords(account.platform, "uploadingWords"),
+            ...getKeywords(account.platform, "uploadFailedWords"),
+            "上传完成",
+            "重新上传",
+            "%",
+          ]),
+        ]);
         const genericDiagnostics =
           account.platform === "douyin"
             ? ""
             : await wc
                 .executeJavaScript(
-                  "(()=>JSON.stringify({url:location.href,buttons:[...document.querySelectorAll('button,[role=button]')].map(e=>({text:(e.textContent||'').trim().slice(0,30),disabled:!!e.disabled,visible:!!e.offsetParent})).filter(e=>e.visible).slice(-40),alerts:[...document.querySelectorAll('[role=alert],[class*=error],[class*=toast],[class*=message]')].filter(e=>e.offsetParent!==null).map(e=>(e.textContent||'').trim().slice(0,120)).filter(Boolean).slice(-10),body:(document.body?.innerText||'').slice(0,6000)}))()",
+                  `(() => {
+                    const progressWords = ${progressProbeWords};
+                    const vis = (e) => !!e && e.getClientRects && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+                    const text = (e) => (e.textContent || "").trim();
+                    const buttons = [...document.querySelectorAll("button,[role=button],a,div,span")]
+                      .filter((e) => vis(e) && e.children.length < 3 && text(e).length > 0 && text(e).length <= 16)
+                      .map((e) => ({ tag: e.tagName, text: text(e).slice(0, 24), disabled: !!e.disabled || e.getAttribute("aria-disabled") === "true" || /disabled/.test(String(e.className || "")) }))
+                      .filter((item, index, list) => list.findIndex((other) => other.text === item.text) === index)
+                      .slice(-40);
+                    const alerts = [...new Set(
+                      [...document.querySelectorAll("[role=alert],[class*=error],[class*=toast],[class*=message]")]
+                        .filter(vis)
+                        .map((e) => text(e).slice(0, 120))
+                        .filter(Boolean),
+                    )].slice(-10);
+                    const progress = [...new Set(
+                      (document.body?.innerText || "").split("\\n")
+                        .map((line) => line.trim())
+                        .filter((line) => line && line.length <= 60 && progressWords.some((word) => line.includes(word))),
+                    )].slice(-12);
+                    const iframes = [...document.querySelectorAll("iframe")].map((f) => String(f.src || "")).filter(Boolean).slice(0, 8);
+                    const dialogs = [...new Set(
+                      [...document.querySelectorAll("[role=dialog],[class*=modal],[class*=dialog]")]
+                        .filter(vis)
+                        .map((e) => text(e).slice(0, 200))
+                        .filter(Boolean),
+                    )].slice(-4);
+                    return JSON.stringify({ url: location.href, buttons, alerts, progress, iframes, dialogs, body: (document.body?.innerText || "").slice(0, 3200) });
+                  })()`,
                 )
                 .catch((error) => "诊断失败：" + String(error));
         if (genericDiagnostics)
@@ -2065,12 +2618,48 @@ export class BrowserManager {
             "publish-not-ready " +
               account.platform +
               " " +
-              String(genericDiagnostics).slice(0, 6500),
+              String(genericDiagnostics).slice(0, 9000),
           );
+        if (account.platform === "kuaishou" && kuaishouProbeState) {
+          kuaishouNetSummaryLogged = true;
+          const summary = JSON.stringify({
+            pending: [...kuaishouProbeState.pending.values()].map((item) => ({
+              method: item.method,
+              url: item.url,
+              elapsedMs: Date.now() - item.startedAt,
+              status: item.status,
+            })),
+            events: kuaishouProbeState.events.slice(-40),
+          });
+          await writeBrowserLog("kuaishou-net-summary " + summary.slice(0, 9000));
+        }
+        const kuaishouPendingNote =
+          account.platform === "kuaishou" &&
+          kuaishouProbeState &&
+          kuaishouProbeState.pending.size
+            ? "；卡住的请求：" +
+              [...kuaishouProbeState.pending.values()]
+                .slice(0, 3)
+                .map((item) => item.method + " " + item.url)
+                .join("、")
+            : "";
+        const uploadDetail = uploadTracker.failureDetail();
+        await writeBrowserLog(
+          "publish-upload-watchdog-stop " +
+            JSON.stringify({
+              platform: account.platform,
+              detail: uploadDetail,
+              reason: uploadTracker.latest?.reason,
+            }),
+        );
         throw new Error(
           account.platform === "xiaohongshu"
-            ? "小红书真实发布按钮持续禁用，请检查视频处理、标题、正文、封面或平台校验提示（页面快照已记录到日志）"
-            : "等待视频上传完成超时" +
+            ? "小红书真实发布按钮持续禁用，请检查视频处理、标题、正文、封面或平台校验提示（页面快照已记录到日志）；" +
+                uploadDetail
+            : "等待视频上传完成超时（" +
+                uploadDetail +
+                "）" +
+                kuaishouPendingNote +
                 (douyinDiagnostics
                   ? "；抖音控件诊断：" + douyinDiagnostics
                   : ""),
@@ -2147,7 +2736,8 @@ export class BrowserManager {
         } else {
           const result = await this.ensureCheckboxByText(
             wc,
-            [/声明原创/, /原创声明/, /原创/],
+            account.platform,
+            getKeywords(account.platform, "originalCheckboxWords"),
             "declare-original " + account.platform,
           );
           if (result.ok && result.checked)
@@ -2242,8 +2832,8 @@ export class BrowserManager {
         // 会导致 buttonPoints=[] → mouse-fallback 盲点坐标、平台从未收到
         // 提交（2026-11-24 用户批次实证）。扩展匹配集合。
         const xhsSubmitTexts = scheduleSetOk
-          ? ["定时发布", "预约发布", "发布", "立即发布", "确认发布"]
-          : ["发布"];
+          ? getKeywords("xiaohongshu", "xhsScheduleSubmitButtons")
+          : getKeywords("xiaohongshu", "publishButtons");
         for (const textNode of nodes.filter(
           (node) =>
             node.nodeName === "#text" &&
@@ -2363,12 +2953,17 @@ export class BrowserManager {
           clicked = true;
         }
       } else if (account.platform === "douyin") {
+        const douyinPublishWords = kwJson("douyin", "publishButtons");
         clicked = await wc.executeJavaScript(
-          "(()=>{const buttons=[...document.querySelectorAll('button')].filter(button=>(button.textContent||'').trim()==='发布'&&!button.disabled&&button.getAttribute('aria-disabled')!=='true');const target=buttons.at(-1);if(!target)return false;target.scrollIntoView({block:'center'});target.focus();target.click();return true})()",
+          "(()=>{const words=" +
+            douyinPublishWords +
+            ";const buttons=[...document.querySelectorAll('button')].filter(button=>words.includes((button.textContent||'').trim())&&!button.disabled&&button.getAttribute('aria-disabled')!=='true');const target=buttons.at(-1);if(!target)return false;target.scrollIntoView({block:'center'});target.focus();target.click();return true})()",
         );
         clickDiagnostics = await wc
           .executeJavaScript(
-            "(()=>JSON.stringify({url:location.href,publishButtons:[...document.querySelectorAll('button')].filter(button=>(button.textContent||'').trim()==='发布').map(button=>({disabled:!!button.disabled,ariaDisabled:button.getAttribute('aria-disabled'),visible:!!button.offsetParent,html:(button.outerHTML||'').slice(0,800)}))}))()",
+            "(()=>{const words=" +
+              douyinPublishWords +
+              ";return JSON.stringify({url:location.href,publishButtons:[...document.querySelectorAll('button')].filter(button=>words.includes((button.textContent||'').trim())).map(button=>({disabled:!!button.disabled,ariaDisabled:button.getAttribute('aria-disabled'),visible:!!button.offsetParent,html:(button.outerHTML||'').slice(0,800)}))})})()",
           )
           .catch((error) => String(error));
         // 点击现场落盘：跳转成功与否、按钮状态、平台拦截提示都要可追溯。
@@ -2408,9 +3003,9 @@ export class BrowserManager {
               .catch(() => ({ body: "", tips: "" }));
             // A) 真正的发布成功提示。必须排除"上传成功"（文件上传完成）
             //    与"上传完成"，它们在上传结束后的投稿页上长期存在。
-            const successTip = /发布成功|作品已发布|发布完成|提交成功|已发布作品/.test(
-              text.body,
-            );
+            const successTip = new RegExp(
+              kwSrcJson("douyin", "douyinSuccessTips"),
+            ).test(text.body);
             if (successTip) return true;
             // B) 已经跳到内容管理页：只有在后台列表里看到目标标题才算落库。
             //    标题由外层注入（draft.title 前 30 字）。
@@ -2478,7 +3073,9 @@ export class BrowserManager {
             );
             const rect = await wc
               .executeJavaScript(
-                "(()=>{const buttons=[...document.querySelectorAll('button')].filter(button=>(button.textContent||'').trim()==='发布'&&!button.disabled);const target=buttons.at(-1);if(!target)return null;target.scrollIntoView({block:'center'});const r=target.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)}})()",
+                "(()=>{const words=" +
+                  douyinPublishWords +
+                  ";const buttons=[...document.querySelectorAll('button')].filter(button=>words.includes((button.textContent||'').trim())&&!button.disabled);const target=buttons.at(-1);if(!target)return null;target.scrollIntoView({block:'center'});const r=target.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)}})()",
               )
               .catch(() => null);
             if (rect && Number.isFinite(rect.x)) {
@@ -2540,7 +3137,15 @@ export class BrowserManager {
         // 没成功（2026-11-26 08:26 批实证：0 个分片 POST，点击发布后
         // toast 连发 5 条「xxx.mp4上传失败，重新上传」），此时必须立即
         // 报真实原因，不能再走下去让验真环节报一个含糊的失败
-        if (douyinToasts.some((t: string) => /上传失败/.test(t)))
+        const douyinUploadFailedTips = getKeywords(
+          "douyin",
+          "douyinUploadFailedTips",
+        );
+        if (
+          douyinToasts.some((t: string) =>
+            douyinUploadFailedTips.some((word) => t.includes(word)),
+          )
+        )
           throw new Error(
             "抖音视频上传失败（平台提示「上传失败，重新上传」），上传通道未成功，多为网络波动；请检查网络后点重新发布重试",
           );
@@ -2553,18 +3158,14 @@ export class BrowserManager {
           .catch((error) => String(error));
         clicked = await this.clickButtonByText(
           wc,
-          ["\u7acb\u5373\u6295\u7a3f"],
+          getKeywords("bilibili", "submitButtons"),
           true,
         );
         if (clicked) {
           await sleep(1200);
           await this.clickButtonByText(
             wc,
-            [
-              "\u786e\u5b9a",
-              "\u786e\u8ba4\u6295\u7a3f",
-              "\u7ee7\u7eed\u6295\u7a3f",
-            ],
+            getKeywords("bilibili", "submitConfirmButtons"),
             true,
           );
         }
@@ -2575,7 +3176,9 @@ export class BrowserManager {
           if (/upload\/success|group=pubed/.test(wc.getURL())) return true;
           return await wc
             .executeJavaScript(
-              "/投稿成功|稿件投递成功|投递成功|成功投稿/.test(document.body?.innerText||'')",
+              "(()=>{const re=new RegExp(" +
+                kwSrcJson("bilibili", "submitSuccessWords") +
+                ");return re.test(document.body?.innerText||'')})()",
             )
             .catch(() => false);
         };
@@ -2586,7 +3189,7 @@ export class BrowserManager {
         const handleBilibiliCoverSyncDialog = async () => {
           const confirmed = await this.clickButtonByText(
             wc,
-            ["确认同步"],
+            getKeywords("bilibili", "coverSyncConfirmButtons"),
             false,
             false,
           );
@@ -2597,11 +3200,28 @@ export class BrowserManager {
           return confirmed;
         };
         // 封面制作弹窗：同步确认后会链式弹出封面编辑器，不点"完成"
-        // 会挡住整页（2026-11-04 Strata 实证：鼠标重试全打在弹窗上）
+        // 会挡住整页（2026-11-04 Strata 实证：鼠标重试全打在弹窗上）。
+        // 新版弹窗按钮是 div.button.submit（文本"完成"/"制作中..."）。
         const handleBilibiliCoverEditor = async () => {
+          const doneWordsJson = kwJson("bilibili", "coverEditorDoneButtons");
+          const editorTitleRe = kwSrcJson("bilibili", "coverEditorTitleWords");
           const done = await wc
             .executeJavaScript(
-              "(()=>{if(!/封面制作/.test(document.body?.innerText||''))return false;const btns=[...document.querySelectorAll('button,[role=button]')].filter(e=>e.getClientRects?.().length>0&&(e.textContent||'').trim()==='完成');const t=btns.at(-1);if(!t)return false;t.click();return true})()",
+              `(() => {
+                const vis = (e) => !!e && e.getClientRects && e.getClientRects().length > 0 && getComputedStyle(e).visibility !== "hidden";
+                const editor = [...document.querySelectorAll(".cover-editor")].find(vis);
+                if (!editor && !new RegExp(${editorTitleRe}).test(document.body?.innerText || "")) return false;
+                const root = editor || document;
+                const doneWords = ${doneWordsJson};
+                const btns = [...root.querySelectorAll(".button.submit, button, [role=button]")]
+                  .filter((e) => vis(e) && doneWords.includes((e.textContent || "").trim()));
+                const t = btns.at(-1);
+                if (!t) return false;
+                if (t.classList?.contains("submit-disabled") || t.disabled || /disabled/i.test(String(t.className || ""))) return false;
+                if (editor && editor.querySelector(".cover-editor-panel-canvas-empty")) return false;
+                t.click();
+                return true;
+              })()`,
             )
             .catch(() => false);
           if (done) {
@@ -2610,6 +3230,25 @@ export class BrowserManager {
           }
           return done;
         };
+        // 投稿被平台校验拦截（如封面未生效时的「请先上传封面」toast）：
+        // 之前只会在 30 秒后打快照并继续无效重试，这里直接识别并快速失败
+        const bilibiliCoverBlockingToast = async () => {
+          const hits = await wc
+            .executeJavaScript(
+              `(() => {
+                const vis = (e) => !!e && e.getClientRects && e.getClientRects().length > 0;
+                const re = new RegExp(${kwSrcJson("bilibili", "coverBlockedToastWords")});
+                return [...new Set(
+                  [...document.querySelectorAll("div,span,p")]
+                    .filter(vis)
+                    .map((e) => (e.textContent || "").trim())
+                    .filter((t) => t && t.length < 160 && re.test(t)),
+                )].slice(-6);
+              })()`,
+            )
+            .catch(() => []);
+          return Array.isArray(hits) ? (hits as string[]) : [];
+        };
         const clearBilibiliSubmitDialogs = async () => {
           for (let round = 0; round < 4; round++) {
             const a = await handleBilibiliCoverSyncDialog();
@@ -2617,13 +3256,30 @@ export class BrowserManager {
             if (!a && !b) break;
           }
         };
+        let blockedToast = "";
         if (clicked) {
-          for (let wait = 0; wait < 10 && !submittedOk; wait++) {
-            await sleep(3000);
+          for (let wait = 0; wait < 30 && !submittedOk; wait++) {
+            await sleep(1000);
             await clearBilibiliSubmitDialogs();
             submittedOk = await bilibiliSubmitted();
+            if (submittedOk) break;
+            const hits = await bilibiliCoverBlockingToast();
+            if (hits.length) {
+              blockedToast = hits[hits.length - 1]!;
+              await writeBrowserLog(
+                "bilibili-submit-blocked " +
+                  JSON.stringify({ toasts: hits, url: wc.getURL() }),
+              );
+              break;
+            }
           }
         }
+        if (!submittedOk && blockedToast)
+          throw new Error(
+            "B站投稿被平台拦截：" +
+              blockedToast +
+              "（自动设置的封面未生效，请重新发布或在发布页手动设置封面）",
+          );
         if (!submittedOk && clicked) {
           // 2026-11-07 Ripple 批次实证：点击后按钮变"提交中..."并
           // 11 分钟不返回，稿件最终没落库（次日预检仍 miss）。此时
@@ -2632,7 +3288,9 @@ export class BrowserManager {
           const submitting = async () =>
             (await wc
               .executeJavaScript(
-                "/提交中\\.\\.\\.|正在提交|投稿处理中/.test(document.body?.innerText||'')",
+                "(()=>{const re=new RegExp(" +
+                  kwSrcJson("bilibili", "submitPendingWords") +
+                  ");return re.test(document.body?.innerText||'')})()",
               )
               .catch(() => false)) as boolean;
           if (await submitting()) {
@@ -2651,7 +3309,12 @@ export class BrowserManager {
                 }),
             );
             if (!submittedOk) {
-              await this.clickButtonByText(wc, ["立即投稿"], true, false);
+              await this.clickButtonByText(
+                wc,
+                getKeywords("bilibili", "submitButtons"),
+                true,
+                false,
+              );
               for (let w = 0; w < 10 && !submittedOk; w++) {
                 await sleep(3000);
                 submittedOk = await bilibiliSubmitted();
@@ -2676,7 +3339,12 @@ export class BrowserManager {
           // 失败当成"稿件列表延迟"去反复验真，白等 6.5 分钟
           const declaration = await this.selectBilibiliDeclaration(wc);
           if (declaration.fixed) {
-            await this.clickButtonByText(wc, ["立即投稿"], true, false);
+            await this.clickButtonByText(
+              wc,
+              getKeywords("bilibili", "submitButtons"),
+              true,
+              false,
+            );
             for (let wait = 0; wait < 10 && !submittedOk; wait++) {
               await sleep(3000);
               await clearBilibiliSubmitDialogs();
@@ -2686,13 +3354,16 @@ export class BrowserManager {
           if (!submittedOk)
             await this.clickButtonByText(
               wc,
-              ["确定", "确认投稿", "继续投稿"],
+              getKeywords("bilibili", "submitConfirmButtons"),
               true,
               false,
             );
+          const submitButtonWords = kwJson("bilibili", "submitButtons");
           const rect = await wc
             .executeJavaScript(
-              "(()=>{const btns=[...document.querySelectorAll('button,[role=button],div,span')].filter(e=>e.getClientRects?.().length>0&&(e.textContent||'').trim()==='立即投稿'&&!e.disabled);const t=btns.at(-1);if(!t)return null;t.scrollIntoView({block:'center'});const r=t.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)}})()",
+              "(()=>{const words=" +
+                submitButtonWords +
+                ";const btns=[...document.querySelectorAll('button,[role=button],div,span')].filter(e=>e.getClientRects?.().length>0&&words.includes((e.textContent||'').trim())&&!e.disabled);const t=btns.at(-1);if(!t)return null;t.scrollIntoView({block:'center'});const r=t.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)}})()",
             )
             .catch(() => null);
           if (rect && Number.isFinite(rect.x)) {
@@ -2733,7 +3404,9 @@ export class BrowserManager {
             // 封面弹窗处理器已验证此路径有效）
             const jsSubmit = await wc
               .executeJavaScript(
-                "(()=>{const btns=[...document.querySelectorAll('button,[role=button],div,span')].filter(e=>e.getClientRects?.().length>0&&(e.textContent||'').trim()==='立即投稿'&&!e.disabled);const t=btns.at(-1);if(!t)return false;(t.closest('button,[role=button]')||t).click();return true})()",
+                "(()=>{const words=" +
+                  submitButtonWords +
+                  ";const btns=[...document.querySelectorAll('button,[role=button],div,span')].filter(e=>e.getClientRects?.().length>0&&words.includes((e.textContent||'').trim())&&!e.disabled);const t=btns.at(-1);if(!t)return false;(t.closest('button,[role=button]')||t).click();return true})()",
               )
               .catch(() => false);
             await writeBrowserLog(
@@ -2759,13 +3432,13 @@ export class BrowserManager {
         // buttonPoints=[]、mouse-fallback 盲点坐标，平台从未收到提交）。
         // 定时场景用专用方法：只认 button 且排除 switch/radio 容器。
         if (scheduleSetOk) {
-          clicked = await this.clickScheduleSubmit(wc);
+          clicked = await this.clickScheduleSubmit(wc, account.platform);
           if (!clicked) {
             // 专用方法没找到 → 退回普通候选（排除误点开关的风险由
             // 上面的容器过滤承担，这里仍带上常规文本兜底）
             clicked = await this.clickButtonByText(
               wc,
-              ["发布", "立即发布", "确认发布", "投稿", "立即投稿", "提交发布", "发表"],
+              getKeywords(account.platform, "publishButtons"),
               true,
               false,
             );
@@ -2779,7 +3452,7 @@ export class BrowserManager {
         } else {
           clicked = await this.clickButtonByText(
             wc,
-            ["发布", "立即发布", "确认发布", "投稿", "立即投稿", "提交发布", "发表"],
+            getKeywords(account.platform, "publishButtons"),
             true,
             account.platform === "weixin",
           );
@@ -2795,7 +3468,7 @@ export class BrowserManager {
           await writeBrowserLog("weixin-publish-retry reason=no-post-create");
           await this.clickButtonByText(
             wc,
-            ["发布", "发表"],
+            getKeywords("weixin", "weixinPublishButtons"),
             true,
             true,
           );
@@ -2807,7 +3480,7 @@ export class BrowserManager {
         if (/xigua\/upload-video/.test(current)) {
           const retry = await this.clickButtonByText(
             wc,
-            ["发布"],
+            getKeywords("toutiao", "publishButtons"),
             true,
             false,
           );
@@ -2833,7 +3506,7 @@ export class BrowserManager {
           await sleep(750);
           const confirmed = await this.clickButtonByText(
             wc,
-            ["确认发布", "确认", "继续发布"],
+            getKeywords(account.platform, "confirmPublishButtons"),
             true,
           );
           if (confirmed) break;
@@ -2851,6 +3524,7 @@ export class BrowserManager {
               : account.platform === "toutiao"
                 ? 120000
                 : 120000,
+        (status, message) => progress(status, message),
       );
       if (result.challenge)
         return { status: "manual_required" as const, message: result.message };
@@ -2886,7 +3560,9 @@ export class BrowserManager {
         // 明确的成功提示；宁可报失败让用户重试，绝不虚报成功。
         const submitted = await wc
           .executeJavaScript(
-            "/定时发布成功|预约发布成功|作品已提交定时|已设定定时发布/.test(document.body?.innerText||'')",
+            "(()=>{const re=new RegExp(" +
+              kwSrcJson(account.platform, "scheduleSuccessWords") +
+              ");return re.test(document.body?.innerText||'')})()",
           )
           .catch(() => false);
         await writeBrowserLog(
@@ -3080,6 +3756,22 @@ export class BrowserManager {
       };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      if (
+        account.platform === "kuaishou" &&
+        kuaishouProbeState &&
+        !kuaishouNetSummaryLogged
+      ) {
+        const summary = JSON.stringify({
+          pending: [...kuaishouProbeState.pending.values()].map((item) => ({
+            method: item.method,
+            url: item.url,
+            elapsedMs: Date.now() - item.startedAt,
+            status: item.status,
+          })),
+          events: kuaishouProbeState.events.slice(-40),
+        });
+        await writeBrowserLog("kuaishou-net-summary " + summary.slice(0, 9000));
+      }
       const evidence = await this.captureFailure(wc, account.platform).catch(
         () => undefined,
       );
@@ -3089,6 +3781,7 @@ export class BrowserManager {
       };
     } finally {
       this.weixinRemoteUploadAt.delete(wc.id);
+      this.weixinUploadActivityAt.delete(wc.id);
       this.weixinUploadFailures.delete(wc.id);
       this.weixinPublishPoints.delete(wc.id);
       this.weixinPostCreateResults.delete(wc.id);
@@ -3105,6 +3798,12 @@ export class BrowserManager {
       this.douyinPublishPosted.delete(wc.id);
       if (xhsNetworkListener)
         wc.debugger.removeListener("message", xhsNetworkListener);
+      if (kuaishouNetworkListener) {
+        wc.debugger.removeListener("message", kuaishouNetworkListener);
+        await wc.debugger
+          .sendCommand("Network.disable")
+          .catch(() => undefined);
+      }
       this.automationWindows.delete(account.id);
       await this.flushAccountSession(account.id, "publish-finished");
       if (!automationWindow.isDestroyed()) automationWindow.destroy();
@@ -3121,7 +3820,10 @@ export class BrowserManager {
       await writeBrowserLog(`plugin[${plugin.id}] ${message}`);
     };
     await progress("opening", "正在准备" + plugin.name + "发布任务…");
-    if (draft.scheduledAt)
+    const supportsSchedule = Boolean(
+      plugin.manifestV2?.capabilities.schedule,
+    );
+    if (draft.scheduledAt && !supportsSchedule)
       return {
         status: "failed" as const,
         message:
@@ -3203,10 +3905,28 @@ export class BrowserManager {
         await log("load-retry account=" + account.id + " attempt=" + loadAttempt);
         await sleep(5000);
       }
+      const stepCount = plugin.manifestV2
+        ? plugin.manifestV2.publish.steps.length
+        : plugin.publish.steps.length;
       await log(
-        `recipe-start account=${account.id} steps=${plugin.publish.steps.length}`,
+        `recipe-start account=${account.id} schema=${plugin.schemaVersion ?? 1} steps=${stepCount}`,
       );
-      const result = await runPluginRecipe(wc, plugin, draft, progress, log);
+      const result = plugin.manifestV2
+        ? await runPluginManifestV2(
+            wc,
+            plugin,
+            plugin.manifestV2,
+            draft,
+            progress,
+            log,
+            {
+              revealWindow: (title) =>
+                this.surfaceAutomationWindowForVerification(wc, title),
+              restoreWindow: () =>
+                this.restoreAutomationWindowAfterVerification(wc),
+            },
+          )
+        : await runPluginRecipe(wc, plugin, draft, progress, log);
       await log(`recipe-done account=${account.id} status=${result.status}`);
       return result;
     } catch (error) {
@@ -3258,8 +3978,11 @@ export class BrowserManager {
         if (ready) return true;
       }
       if (!plugin || plugin.capabilities.editorCheck !== "exclusive") {
+        const hints = kwJson(platform, "titleHints");
         const ready = await wc.executeJavaScript(
-          "!!document.querySelector('textarea,[contenteditable=true],input[placeholder*=标题]')",
+          "(()=>{const hints=" +
+            hints +
+            ";return !!document.querySelector('textarea,[contenteditable=true]')||[...document.querySelectorAll('input')].some(e=>hints.some(w=>(e.getAttribute('placeholder')||'').includes(w)))})()",
         );
         if (ready) return true;
       }
@@ -3267,7 +3990,12 @@ export class BrowserManager {
     }
     return false;
   }
-  private async findFileInputNearText(wc: Electron.WebContents, text: string) {
+  private async findFileInputNearText(
+    wc: Electron.WebContents,
+    text: string | string[],
+    kind?: "image" | "video",
+  ) {
+    const words = Array.isArray(text) ? text : [text];
     if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
     await wc.debugger.sendCommand("DOM.enable");
     const flattened = await wc.debugger.sendCommand(
@@ -3320,8 +4048,19 @@ export class BrowserManager {
       }
       return found;
     };
-    const wantsImage = /封面|图片/.test(text),
-      wantsVideo = /视频/.test(text) && !wantsImage;
+    const joinedText = words.join(" ");
+    const wantsImage =
+      kind === "image" ||
+      (kind !== "video" &&
+        getKeywords("douyin", "imageWords").some((word) =>
+          joinedText.includes(word),
+        )),
+      wantsVideo =
+        kind === "video" ||
+        (!wantsImage &&
+          getKeywords("douyin", "videoWords").some((word) =>
+            joinedText.includes(word),
+          ));
     const candidates = new Map<
       number,
       {
@@ -3333,7 +4072,8 @@ export class BrowserManager {
     >();
     for (const textNode of nodes.filter(
       (node) =>
-        node.nodeName === "#text" && (node.nodeValue || "").trim() === text,
+        node.nodeName === "#text" &&
+        words.includes((node.nodeValue || "").trim()),
     )) {
       let textY = -1,
         textArea = Number.MAX_SAFE_INTEGER;
@@ -3388,7 +4128,11 @@ export class BrowserManager {
       (a, b) => a.score - b.score || b.y - a.y || a.area - b.area,
     )[0]?.input;
   }
-  private async clickSmallestByText(wc: Electron.WebContents, text: string) {
+  private async clickSmallestByText(
+    wc: Electron.WebContents,
+    text: string | string[],
+  ) {
+    const words = Array.isArray(text) ? text : [text];
     if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
     await wc.debugger.sendCommand("DOM.enable");
     const flattened = await wc.debugger.sendCommand(
@@ -3411,7 +4155,8 @@ export class BrowserManager {
     }> = [];
     for (const textNode of nodes.filter(
       (node) =>
-        node.nodeName === "#text" && (node.nodeValue || "").trim() === text,
+        node.nodeName === "#text" &&
+        words.includes((node.nodeValue || "").trim()),
     )) {
       let current: typeof textNode | undefined = textNode.parentId
         ? byId.get(textNode.parentId)
@@ -3499,10 +4244,14 @@ export class BrowserManager {
    */
   private async clickScheduleSubmit(
     wc: Electron.WebContents,
+    platform: string,
   ): Promise<boolean> {
+    const submitReSrc = kwExactSrcJson(platform, "scheduleSubmitButtons");
     const point = (await wc
       .executeJavaScript(
-        "(()=>{const vis=e=>{const r=e.getBoundingClientRect();return r.width>8&&r.height>8&&getComputedStyle(e).visibility!=='hidden'};const bad=e=>!!e.closest('.custom-switch-wrapper,.ant-radio-wrapper,.d-switch,[role=switch],label');const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const c=all(document).filter(e=>vis(e)&&e.matches('button,[role=button]')&&!bad(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&/^(定时发布|预约发布|发布|立即发布|确认发布|提交发布|投稿|立即投稿|发表)$/.test((e.textContent||'').trim()));c.sort((a,b)=>b.getBoundingClientRect().bottom-a.getBoundingClientRect().bottom);const e=c[0];if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),text:(e.textContent||'').trim(),tag:e.tagName}})()",
+        "(()=>{const vis=e=>{const r=e.getBoundingClientRect();return r.width>8&&r.height>8&&getComputedStyle(e).visibility!=='hidden'};const bad=e=>!!e.closest('.custom-switch-wrapper,.ant-radio-wrapper,.d-switch,[role=switch],label');const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const re=new RegExp(" +
+          submitReSrc +
+          ");const c=all(document).filter(e=>vis(e)&&e.matches('button,[role=button]')&&!bad(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&re.test((e.textContent||'').trim()));c.sort((a,b)=>b.getBoundingClientRect().bottom-a.getBoundingClientRect().bottom);const e=c[0];if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),text:(e.textContent||'').trim(),tag:e.tagName}})()",
       )
       .catch(() => null)) as { x: number; y: number; text: string } | null;
     if (!point) return false;
@@ -3530,9 +4279,12 @@ export class BrowserManager {
   ) {
     if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
     const weixinPoint = this.weixinPublishPoints.get(wc.id);
+    const weixinPublishWords = getKeywords("weixin", "weixinPublishButtons");
     if (
       trustedOnly &&
-      texts.some((text) => /发布|发表/.test(text))
+      weixinPublishWords.some((word) =>
+        texts.some((text) => text.includes(word)),
+      )
     ) {
       // 视频号编辑器由 Wujie 挂载在子 frame 中。主文档坐标有时只命中
       // 宿主包装层，因此先在每个实际 frame 内触发对应按钮。
@@ -3697,14 +4449,17 @@ export class BrowserManager {
     const labels = Array.isArray(selector)
       ? selector
       : selector === "toutiao-cover"
-        ? ["本地上传", "上传图片", "点击上传", "上传封面"]
+        ? getKeywords("toutiao", "uploadButtonToutiaoCover")
         : selector === "douyin"
-          ? ["上传视频", "点击上传", "选择视频", "上传"]
-          : ["上传视频", "点击上传", "选择文件"];
+          ? getKeywords("douyin", "uploadButtonDouyin")
+          : getKeywords("douyin", "uploadButtonDefault");
+    const imageWords = getKeywords("douyin", "imageWords");
     const imageMode =
+      selector === "toutiao-cover" ||
       (Array.isArray(selector) &&
-        selector.some((value) => /封面|图片/.test(value))) ||
-      selector === "toutiao-cover";
+        selector.some((value) =>
+          imageWords.some((word) => value.includes(word)),
+        ));
     const before = (await this.getFileInputs(wc).catch(() => [])).map(
       (input) => input.nodeId,
     );
@@ -3731,7 +4486,7 @@ export class BrowserManager {
       // Input.dispatchMouseEvent 做可信点击。
       const point = (await wc
         .executeJavaScript(
-          "((labels,insideDialog)=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const inDialog=e=>{for(let p=e.parentElement;p;p=p.parentElement){const c=String(p.className||'')+' '+(p.id||'');if(/modal|Modal|dialog|Dialog|popup|Popup/.test(c)||p.getAttribute?.('role')==='dialog')return true}return false};for(const label of labels){const c=all(document).filter(e=>visible(e)&&(e.textContent||'').trim()===label&&e.children.length<5&&(!insideDialog||inDialog(e)));c.sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height});const t=c[0];if(!t)continue;t.scrollIntoView({block:'center'});const r=t.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),label}}return null})(" +
+          "((labels,insideDialog)=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const inDialog=e=>{for(let p=e.parentElement;p;p=p.parentElement){const c=String(p.className||'')+' '+(p.id||'')+' '+(p.tagName||'');if(/modal|Modal|dialog|Dialog|popup|Popup/.test(c)||p.getAttribute?.('role')==='dialog')return true}return false};for(const label of labels){const c=all(document).filter(e=>visible(e)&&(e.textContent||'').trim()===label&&e.children.length<5&&(!insideDialog||inDialog(e)));c.sort((a,b)=>{const ar=a.getBoundingClientRect(),br=b.getBoundingClientRect();return ar.width*ar.height-br.width*br.height});const t=c[0];if(!t)continue;t.scrollIntoView({block:'center'});const r=t.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),label}}return null})(" +
             JSON.stringify(labels) +
             "," +
             String(options?.insideDialog === true) +
@@ -4011,6 +4766,170 @@ export class BrowserManager {
     return undefined;
   }
   /**
+   * 挂载快手上传链路网络探针：记录上传前置（pre/config/domain）、分片上传
+   * （api/upload*）、发布提交与身份验证请求的状态、失败原因与挂起项。
+   * 2026-12-23 实证：快手任务停在 0%「上传中」直至超时，页面已进入上传态，
+   * 需要区分是请求挂起、身份验证弹窗还是服务端拒绝。
+   */
+  private async installKuaishouNetworkProbe(
+    wc: Electron.WebContents,
+  ): Promise<
+    | {
+        listener: (_event: Electron.Event, method: string, params: any) => void;
+        state: KuaishouNetworkProbeState;
+      }
+    | undefined
+  > {
+    const state: KuaishouNetworkProbeState = {
+      events: [],
+      pending: new Map(),
+    };
+    const pushEvent = (text: string) => {
+      state.events.push(new Date().toISOString().slice(11, 23) + " " + text);
+      if (state.events.length > 120)
+        state.events.splice(0, state.events.length - 120);
+    };
+    const relevantUrl = (url: string) =>
+      /(?:api\/upload|rest\/cp\/works|forward\/cp|upload\/|upload\?|publish|submit|verify|identity|captcha)/i.test(
+        url,
+      ) &&
+      !/\.(?:js|css|png|jpe?g|webp|gif|svg|woff2?|ttf|map)(?:\?|$)/i.test(url);
+    try {
+      if (!wc.debugger.isAttached()) {
+        try {
+          wc.debugger.attach("1.3");
+        } catch (error) {
+          await writeBrowserLog(
+            "kuaishou-debugger-attach-failed " + String(error),
+          );
+          return undefined;
+        }
+      }
+      await cdpWithTimeout(
+        wc.debugger.sendCommand("Network.enable"),
+        10000,
+        "kuaishou-network-enable",
+      );
+      const listener = (_event: Electron.Event, method: string, params: any) => {
+        if (method === "Network.requestWillBeSent") {
+          const { requestId, request, type } = params as {
+            requestId?: string;
+            type?: string;
+            request?: { url?: string; method?: string; postData?: string };
+          };
+          if (!requestId || !request?.url || !relevantUrl(request.url)) return;
+          if (type && /^(Script|Stylesheet|Image|Font|Media)$/.test(type))
+            return;
+          const methodName = request.method || "GET";
+          const url = request.url.split("?")[0].slice(0, 220);
+          state.pending.set(requestId, {
+            method: methodName,
+            url,
+            startedAt: Date.now(),
+          });
+          pushEvent(
+            "req " +
+              methodName +
+              " " +
+              url +
+              " len=" +
+              (request.postData || "").length,
+          );
+          void writeBrowserLog(
+            "kuaishou-net-request " +
+              JSON.stringify({
+                method: methodName,
+                url,
+                bodyLength: (request.postData || "").length,
+              }),
+          );
+          return;
+        }
+        if (method === "Network.responseReceived") {
+          const { requestId, response } = params as {
+            requestId?: string;
+            response?: { url?: string; status?: number };
+          };
+          const pending = requestId ? state.pending.get(requestId) : undefined;
+          if (!pending) return;
+          pending.status = response?.status ?? 0;
+          const elapsedMs = Date.now() - pending.startedAt;
+          pushEvent(
+            "res " +
+              pending.status +
+              " " +
+              pending.url +
+              " (" +
+              elapsedMs +
+              "ms)",
+          );
+          void writeBrowserLog(
+            "kuaishou-net-response " +
+              JSON.stringify({
+                status: pending.status,
+                url: pending.url,
+                elapsedMs,
+              }),
+          );
+          return;
+        }
+        if (method === "Network.loadingFailed") {
+          const { requestId, errorText, canceled } = params as {
+            requestId?: string;
+            errorText?: string;
+            canceled?: boolean;
+          };
+          const pending = requestId ? state.pending.get(requestId) : undefined;
+          if (!requestId || !pending) return;
+          state.pending.delete(requestId);
+          const elapsedMs = Date.now() - pending.startedAt;
+          pushEvent(
+            "fail " +
+              (errorText || "unknown") +
+              " canceled=" +
+              String(Boolean(canceled)) +
+              " " +
+              pending.url,
+          );
+          void writeBrowserLog(
+            "kuaishou-net-failed " +
+              JSON.stringify({
+                url: pending.url,
+                errorText: errorText || "",
+                canceled: Boolean(canceled),
+                elapsedMs,
+              }),
+          );
+          return;
+        }
+        if (method === "Network.loadingFinished") {
+          const { requestId, encodedDataLength } = params as {
+            requestId?: string;
+            encodedDataLength?: number;
+          };
+          const pending = requestId ? state.pending.get(requestId) : undefined;
+          if (!requestId || !pending) return;
+          state.pending.delete(requestId);
+          pushEvent(
+            "done " +
+              pending.url +
+              " " +
+              (encodedDataLength ?? 0) +
+              "B (" +
+              (Date.now() - pending.startedAt) +
+              "ms)",
+          );
+        }
+      };
+      wc.debugger.on("message", listener);
+      void writeBrowserLog("kuaishou-network-probe-installed");
+      return { listener, state };
+    } catch (error) {
+      await writeBrowserLog("kuaishou-network-probe-failed " + String(error));
+      return undefined;
+    }
+  }
+  /**
    * 挂载抖音发布 API 响应监听。必须在页面加载完成后调用：about:blank 上
    * 的 debugger.attach / Network.enable 会永久挂起（2026-10-26 抖音任务
    * 卡在"等待自动发布"实证）。所有 CDP 调用都带超时护栏。
@@ -4185,7 +5104,8 @@ export class BrowserManager {
    */
   private async ensureCheckboxByText(
     wc: Electron.WebContents,
-    patterns: RegExp[],
+    platform: string,
+    words: string[],
     logTag: string,
     attempts = 3,
   ): Promise<{
@@ -4197,6 +5117,9 @@ export class BrowserManager {
     const frames = [wc.mainFrame, ...wc.mainFrame.framesInSubtree];
     const attemptsLog: Array<Record<string, unknown>> = [];
     const mark = "data-multipublish-probe";
+    const publishButtonWords = kwJson(platform, "publishButtons");
+    const expanderReSrc = kwExactSrcJson(platform, "originalExpanderWords");
+    const matchWords = JSON.stringify(words);
     for (let round = 0; round < attempts; round++) {
       if (round > 0) {
         // 平台发布表单是异步渲染的：抖音 content/upload 会自动跳到
@@ -4207,19 +5130,22 @@ export class BrowserManager {
       // 等待页面出现"发布"按钮，确保表单主体已渲染完毕
       await wc
         .executeJavaScript(
-          "(()=>{const b=[...document.querySelectorAll('button')].find(x=>(x.textContent||'').trim()==='发布');if(b){b.scrollIntoView({block:'center'});return true}return false})()",
+          "(()=>{const words=" +
+            publishButtonWords +
+            ";const b=[...document.querySelectorAll('button')].find(x=>words.includes((x.textContent||'').trim()));if(b){b.scrollIntoView({block:'center'});return true}return false})()",
         )
         .catch(() => false);
       for (const frame of frames) {
       // 阶段一：探测候选控件（只标记，不点击）
       const probe = `(()=>{
         const visible=el=>!!el&&!!el.getClientRects&&el.getClientRects().length>0;
-        const patterns=${JSON.stringify(patterns.map((p) => p.source))}.map(s=>new RegExp(s));
+        const matchWords=${matchWords};
+        const expandRe=new RegExp(${expanderReSrc});
         // 展开折叠区：只点真正的折叠入口。严禁把目标开关自己的文案
         // （声明原创/原创声明）当折叠入口——那会先把开关拨乱
         // （22:53 批次实证：expander 点击与后续点击相互抵消，最终停在未勾选）
         for(const ex of [...document.querySelectorAll('button,div,span,label,a')]
-          .filter(e=>visible(e)&&/^(更多设置|更多选项|高级设置|作品声明|同步发布|同步到|全部设置)$/.test((e.textContent||'').trim()))
+          .filter(e=>visible(e)&&expandRe.test((e.textContent||'').trim()))
           .slice(0,5)){try{(ex.closest('button')||ex).click()}catch{}}
         const isControl=el=>{
           if(!el||el.tagName==='INPUT')return false;
@@ -4244,7 +5170,7 @@ export class BrowserManager {
         const texts=[...document.querySelectorAll('*')].filter(e=>{
           if(e.children&&e.children.length)return false;
           const t=(e.textContent||'').trim();
-          return t&&t.length<=40&&patterns.some(p=>p.test(t));
+          return t&&t.length<=40&&matchWords.some(w=>t.includes(w));
         });
         for(const t of texts){
           const label=(t.textContent||'').trim();
@@ -4706,6 +5632,8 @@ export class BrowserManager {
         kind: "title" | "description";
         score: number;
       }>;
+      const weixinTitleHints = getKeywords("weixin", "titleHints");
+      const weixinShortTitleHints = getKeywords("weixin", "shortTitleHints");
       for (const node of nodes) {
         const attrs = readAttributes(node);
         const placeholder =
@@ -4714,7 +5642,7 @@ export class BrowserManager {
         const isTitle =
           node.nodeName === "INPUT" &&
           !/file|hidden/i.test(attrs.get("type") || "") &&
-          /标题|作品名称|视频名称/.test(placeholder);
+          weixinTitleHints.some((word) => placeholder.includes(word));
         if (!isDescription && !isTitle) continue;
         const area = await visible(node);
         if (!area || !node.backendNodeId) continue;
@@ -4724,7 +5652,9 @@ export class BrowserManager {
           kind: isDescription ? "description" : "title",
           score:
             (isDescription ? 0 : 100) +
-            (/短标题/.test(placeholder) ? -50 : 0) -
+            (weixinShortTitleHints.some((word) => placeholder.includes(word))
+              ? -50
+              : 0) -
             Math.min(area / 100000, 10),
         });
       }
@@ -4831,8 +5761,14 @@ export class BrowserManager {
         );
       await sleep(800);
       await typeInto(descriptionCandidate.backendNodeId, draft.description);
+      const weixinReadHints = JSON.stringify([
+        ...weixinTitleHints,
+        ...weixinShortTitleHints,
+      ]);
       const weixinFilled = await wc.executeJavaScript(
-        "(()=>{const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const visible=e=>e&&e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';const fields=all(document).filter(e=>visible(e)&&(e.matches?.('input,textarea,[contenteditable]')||e.getAttribute?.('contenteditable')!==null));const title=fields.find(e=>e.tagName==='INPUT'&&/短标题|标题|作品名称|视频名称/.test(e.getAttribute('placeholder')||''));const description=fields.find(e=>e.getAttribute('contenteditable')!==null);return{title:typeof title?.value==='string'?title.value:title?.textContent||'',description:description?.textContent||''}})()",
+        "(()=>{const titleHints=" +
+          weixinReadHints +
+          ";const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const visible=e=>e&&e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';const fields=all(document).filter(e=>visible(e)&&(e.matches?.('input,textarea,[contenteditable]')||e.getAttribute?.('contenteditable')!==null));const title=fields.find(e=>e.tagName==='INPUT'&&titleHints.some(w=>(e.getAttribute('placeholder')||'').includes(w)));const description=fields.find(e=>e.getAttribute('contenteditable')!==null);return{title:typeof title?.value==='string'?title.value:title?.textContent||'',description:description?.textContent||''}})()",
       );
       if (
         weixinFilled.title !== title ||
@@ -4853,10 +5789,19 @@ export class BrowserManager {
       tags: draft.topics,
       platform,
     });
+    const genericHints =
+      ";const titleHints=" +
+      kwJson(platform, "titleHints") +
+      ";const descHints=" +
+      kwJson(platform, "descriptionHints") +
+      ";const tagHints=" +
+      kwJson(platform, "tagHints") +
+      ";";
     const genericFilled = await wc.executeJavaScript(
       "(()=>{const data=" +
         payload +
-        ";const visible=e=>e&&e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const set=(el,value)=>{if(!el)return false;el.focus();if(el.isContentEditable||el.hasAttribute?.('contenteditable')){el.textContent=value;el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:value}));el.dispatchEvent(new Event('change',{bubbles:true}))}else{let proto=el;let setter;while(proto&&!setter){setter=Object.getOwnPropertyDescriptor(proto,'value')?.set;proto=Object.getPrototypeOf(proto)}setter?setter.call(el,value):el.value=value;el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:value}));el.dispatchEvent(new Event('change',{bubbles:true}))}el.blur?.();return true};const fields=all(document).filter(e=>visible(e)&&e.matches?.('input,textarea,[contenteditable]'));const hint=e=>(e.getAttribute('placeholder')||e.getAttribute('data-placeholder')||'');const title=fields.find(e=>/标题|作品名称|视频名称|0～30|0-30/.test(hint(e)))||fields.find(e=>e.tagName==='INPUT'&&e.type==='text');const description=data.platform==='bilibili'?fields.find(e=>e.tagName==='TEXTAREA'&&/更全面|相关信息|视频/.test(hint(e)))||fields.find(e=>e.tagName==='TEXTAREA'):fields.find(e=>/简介|描述|正文|内容/.test(hint(e)))||fields.find(e=>e.tagName==='TEXTAREA')||fields.find(e=>(e.isContentEditable||e.hasAttribute?.('contenteditable'))&&e!==title);const titleSet=set(title,data.title);const descriptionSet=set(description,data.description);const tagField=fields.find(e=>/话题|标签/.test(hint(e)));if(tagField&&data.tags.length)set(tagField,data.tags.map(t=>'#'+t).join(' '));return{titleSet,descriptionSet,title:typeof title?.value==='string'?title.value:title?.textContent||'',description:typeof description?.value==='string'?description.value:description?.textContent||'',fieldCount:fields.length}})()",
+        genericHints +
+        "const visible=e=>e&&e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const set=(el,value)=>{if(!el)return false;el.focus();if(el.isContentEditable||el.hasAttribute?.('contenteditable')){el.textContent=value;el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:value}));el.dispatchEvent(new Event('change',{bubbles:true}))}else{let proto=el;let setter;while(proto&&!setter){setter=Object.getOwnPropertyDescriptor(proto,'value')?.set;proto=Object.getPrototypeOf(proto)}setter?setter.call(el,value):el.value=value;el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:value}));el.dispatchEvent(new Event('change',{bubbles:true}))}el.blur?.();return true};const fields=all(document).filter(e=>visible(e)&&e.matches?.('input,textarea,[contenteditable]'));const hint=e=>(e.getAttribute('placeholder')||e.getAttribute('data-placeholder')||'');const title=fields.find(e=>titleHints.some(w=>hint(e).includes(w)))||fields.find(e=>e.tagName==='INPUT'&&e.type==='text');const description=data.platform==='bilibili'?fields.find(e=>e.tagName==='TEXTAREA'&&descHints.some(w=>hint(e).includes(w)))||fields.find(e=>e.tagName==='TEXTAREA'):fields.find(e=>descHints.some(w=>hint(e).includes(w)))||fields.find(e=>e.tagName==='TEXTAREA')||fields.find(e=>(e.isContentEditable||e.hasAttribute?.('contenteditable'))&&e!==title);const titleSet=set(title,data.title);const descriptionSet=set(description,data.description);const tagField=fields.find(e=>tagHints.some(w=>hint(e).includes(w)));if(tagField&&data.tags.length)set(tagField,data.tags.map(t=>'#'+t).join(' '));return{titleSet,descriptionSet,title:typeof title?.value==='string'?title.value:title?.textContent||'',description:typeof description?.value==='string'?description.value:description?.textContent||'',fieldCount:fields.length}})()",
     );
     if (platform === "toutiao") {
       if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
@@ -4865,6 +5810,7 @@ export class BrowserManager {
         depth: -1,
         pierce: true,
       });
+      const toutiaoTitleHints = getKeywords("toutiao", "titleHints");
       const titleNodes = (flat.nodes as Array<{
         nodeName: string;
         backendNodeId?: number;
@@ -4875,7 +5821,7 @@ export class BrowserManager {
         for (let i = 0; i < attrs.length; i += 2)
           if (
             attrs[i] === "placeholder" &&
-            /0[～-]30|标题/.test(attrs[i + 1] || "")
+            toutiaoTitleHints.some((word) => (attrs[i + 1] || "").includes(word))
           )
             return true;
         return false;
@@ -4914,7 +5860,9 @@ export class BrowserManager {
       // main document query finds nothing, so poll every frame before
       // declaring the input ineffective.
       const titleQuery =
-        "((value)=>{const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const hint=e=>(e.placeholder||'')+(e.getAttribute('data-placeholder')||'');const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;const inputs=all(document).filter(e=>visible(e)&&e.matches?.('input')&&/[0-9][～-]30|标题/.test(hint(e)));for(const e of inputs){e.focus();setter?setter.call(e,''):e.value='';e.dispatchEvent(new InputEvent('input',{bubbles:true}));setter?setter.call(e,value):e.value=value;e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:value}));e.dispatchEvent(new Event('change',{bubbles:true}));e.blur?.()}return{values:inputs.map(e=>e.value),placeholders:inputs.map(e=>hint(e)),value:inputs.at(-1)?.value||'',placeholder:inputs.at(-1)?hint(inputs.at(-1))||inputs.at(-1).placeholder||'':''}})(" +
+        "((value)=>{const titleHints=" +
+        kwJson("toutiao", "titleHints") +
+        ";const visible=e=>!!e&&e.getClientRects?.().length>0&&getComputedStyle(e).visibility!=='hidden';const all=root=>{const r=[];for(const e of root.querySelectorAll('*')){r.push(e);if(e.shadowRoot)r.push(...all(e.shadowRoot))}return r};const hint=e=>(e.placeholder||'')+(e.getAttribute('data-placeholder')||'');const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;const inputs=all(document).filter(e=>visible(e)&&e.matches?.('input')&&titleHints.some(w=>hint(e).includes(w)));for(const e of inputs){e.focus();setter?setter.call(e,''):e.value='';e.dispatchEvent(new InputEvent('input',{bubbles:true}));setter?setter.call(e,value):e.value=value;e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:value}));e.dispatchEvent(new Event('change',{bubbles:true}));e.blur?.()}return{values:inputs.map(e=>e.value),placeholders:inputs.map(e=>hint(e)),value:inputs.at(-1)?.value||'',placeholder:inputs.at(-1)?hint(inputs.at(-1))||inputs.at(-1).placeholder||'':''}})(" +
         JSON.stringify(title) +
         ")";
       let titleState: { value: string; placeholder: string } = {
@@ -4991,13 +5939,102 @@ export class BrowserManager {
       }
     }
   }
+  private async kuaishouIdentityVerificationPending(
+    wc: Electron.WebContents,
+  ): Promise<boolean> {
+    return (await wc
+      .executeJavaScript(
+        "(()=>{const vis=e=>!!e&&e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';const frame=[...document.querySelectorAll('iframe')].find(f=>vis(f)&&/(?:verify-sms|ztUnionVerify|unified\\/tools\\/verification|identity-verification)/i.test(f.src||''));return !!frame})()",
+      )
+      .catch(() => false)) as boolean;
+  }
+  private async setKuaishouVerificationNotice(
+    wc: Electron.WebContents,
+    visible: boolean,
+  ) {
+    const script = visible
+      ? "(()=>{const id='multipublish-kuaishou-verify-notice';let el=document.getElementById(id);if(!el){el=document.createElement('div');el.id=id;el.style.cssText='position:fixed;top:0;left:0;right:0;z-index:2147483647;padding:12px 20px;background:#d46b08;color:#fff;font:600 15px/1.5 sans-serif;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.3)';el.textContent='快手要求手机号验证：请在下方完成短信验证（需本人操作），验证通过后会自动继续发布，请勿关闭本窗口';(document.body||document.documentElement).appendChild(el);}return true})()"
+      : "(()=>{const el=document.getElementById('multipublish-kuaishou-verify-notice');if(el)el.remove();return true})()";
+    await wc.executeJavaScript(script).catch(() => false);
+  }
+  private async flushVerificationSession(wc: Electron.WebContents) {
+    try {
+      await wc.session.cookies.flushStore();
+      wc.session.flushStorageData();
+      await writeBrowserLog("kuaishou-verification-session-flushed");
+    } catch (error) {
+      await writeBrowserLog(
+        "kuaishou-verification-session-flush-failed " + String(error),
+      );
+    }
+  }
+  private surfaceAutomationWindowForVerification(
+    wc: Electron.WebContents,
+    title: string,
+    onlyIfUnfocused = false,
+  ) {
+    const win = BrowserWindow.fromWebContents(wc);
+    if (!win || win.isDestroyed()) return;
+    if (
+      onlyIfUnfocused &&
+      win.isVisible() &&
+      win.isFocused() &&
+      !win.isMinimized()
+    )
+      return;
+    const area = screen.getPrimaryDisplay().workArea;
+    const width = Math.min(1100, Math.max(720, area.width - 80));
+    const height = Math.min(820, Math.max(560, area.height - 80));
+    win.setTitle(title);
+    win.setSkipTaskbar(false);
+    win.setBounds({
+      x: area.x + Math.max(0, Math.round((area.width - width) / 2)),
+      y: area.y + Math.max(0, Math.round((area.height - height) / 2)),
+      width,
+      height,
+    });
+    win.setOpacity(1);
+    win.setAlwaysOnTop(true);
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    win.setAlwaysOnTop(false);
+  }
+  private restoreAutomationWindowAfterVerification(
+    wc: Electron.WebContents,
+  ) {
+    const win = BrowserWindow.fromWebContents(wc);
+    if (!win || win.isDestroyed()) return;
+    win.setTitle("MultiPublish");
+    win.setSkipTaskbar(true);
+    win.setOpacity(0.01);
+    win.setBounds({ x: -10000, y: -10000, width: 1280, height: 900 });
+  }
   private async waitForPublishReady(
     wc: Electron.WebContents,
     platform: Account["platform"],
     timeout: number,
+    options?: PublishReadyWaitOptions,
   ) {
+    const tracker =
+      options?.tracker ??
+      new PublishUploadTracker({
+        platform,
+        baseTimeoutMs: timeout,
+        fileSizeBytes: options?.fileSizeBytes,
+        hardDeadline: options?.hardDeadline,
+      });
+    const onNotice = options?.onNotice;
     const start = Date.now();
     let lastDiagnosticAt = 0;
+    // 快手风控手机号/短信验证：2026-12-23 实证，上传接口 upload/isolation/pre
+    // 返回 400011 后页面会在跨域 iframe 里弹出「手机号码验证」，验证完成前
+    // 上传停在 0%。验证码必须由用户本人输入，检测到后把离屏发布窗口显示到
+    // 屏幕交给用户操作，验证通过自动继续；验证等待单独计时（不占用上传
+    // 超时），最长 10 分钟，避免用户取验证码稍慢就被判定失败。
+    let kuaishouVerifySince = 0;
+    let kuaishouVerifySurfaceAt = 0;
+    const kuaishouVerifyWaitLimit = 10 * 60 * 1000;
     // 抖音"仍在解析"状态的起始时刻：用于 180 秒宽限（文案残留时不卡死）
     let douyinBusySince = 0;
     // 抖音"无 video 元素"宽限的起始时刻：必须放在 while 循环外。此前
@@ -5008,15 +6045,61 @@ export class BrowserManager {
     // 抖音"上传失败"持续计时：上传失败文案可能在上传重试期间一闪而过，
     // 持续 15 秒仍在才判定真失败，避免误杀正在自动重试的上传
     let douyinFailSince = 0;
-    while (Date.now() - start < timeout) {
+    const readyStateScript =
+      "(()=>{const visible=e=>!!e&&e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';const roots=[document],nodes=[];for(let i=0;i<roots.length;i++){for(const e of roots[i].querySelectorAll('*')){nodes.push(e);if(e.shadowRoot)roots.push(e.shadowRoot)}}const text=roots.map(root=>root===document?(document.body?.innerText||''):(root.textContent||'')).join(' ');const buttons=nodes.filter(e=>e.matches?.('button,[role=button],div,span')&&visible(e));const videos=nodes.filter(e=>e.tagName==='VIDEO');const challenge=new RegExp(" +
+      kwSrcJson(platform, "readyChallengeWords") +
+      ").test(text);const uploading=new RegExp(" +
+      kwSrcJson(platform, "uploadingWords") +
+      ").test(text);const failed=new RegExp(" +
+      kwSrcJson(platform, "uploadFailedWords") +
+      ").test(text)&&!new RegExp(" +
+      kwSrcJson(platform, "uploadSuccessWords") +
+      ").test(text);const publishRe=new RegExp(" +
+      kwExactSrcJson(platform, "publishButtons") +
+      ");const publish=buttons.some(b=>publishRe.test((b.textContent||'').trim())&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'&&!String(b.className||'').includes('disabled'));const videoReady=videos.some(v=>(v.currentSrc||v.src||'').includes('finder.video.qq.com')||(Number.isFinite(v.duration)&&v.duration>0&&v.readyState>=1));const uploaded=!failed&&(videoReady||new RegExp(" +
+      kwSrcJson(platform, "uploadDoneWords") +
+      ").test(text));const douyinBusy=new RegExp(" +
+      kwSrcJson(platform, "douyinBusyWords") +
+      ").test(text);return{challenge,uploading,failed,publish,uploaded,videoReady,douyinBusy,text:text.slice(-20000),url:location.href}})()";
+    const weixinUploadingRe = getKeywordRegex("weixin", "weixinUploadingWords");
+    const xhsReadyRe = getKeywordRegex("xiaohongshu", "xhsReadyWords");
+    const toutiaoRetryWords = getKeywords("toutiao", "toutiaoUploadRetryButtons");
+    const toutiaoSuccessRe = getKeywordRegex(
+      "toutiao",
+      "toutiaoUploadSuccessWords",
+    );
+    let weixinLastObservedActivityAt = 0;
+    const observeProgress = async (sample: UploadProgressSample) => {
+      const result = tracker.observe(sample);
+      if (result.notice) await onNotice?.("uploading", result.notice);
+      if (!result.keepWaiting) {
+        await writeBrowserLog(
+          "publish-upload-watchdog-stop " +
+            JSON.stringify({
+              platform,
+              reason: result.reason,
+              detail: tracker.failureDetail(),
+            }),
+        );
+      }
+      return result;
+    };
+    while (
+      Date.now() < tracker.currentDeadline() ||
+      (platform === "kuaishou" && kuaishouVerifySince > 0)
+    ) {
       if (wc.isDestroyed()) throw new Error("发布窗口已关闭");
       const uploadFailure = this.weixinUploadFailures.get(wc.id);
       if (platform === "weixin" && uploadFailure) throw new Error(uploadFailure);
       if (platform === "weixin") {
+        const weixinPublishTexts = getKeywords("weixin", "weixinPublishButtons");
         const remoteUploadAt = this.weixinRemoteUploadAt.get(wc.id) || 0;
         const remoteUploadAge = remoteUploadAt
           ? Date.now() - remoteUploadAt
           : 0;
+        const weixinPartAt = this.weixinUploadActivityAt.get(wc.id) || 0;
+        const partActivity = weixinPartAt > weixinLastObservedActivityAt;
+        if (partActivity) weixinLastObservedActivityAt = weixinPartAt;
         if (!remoteUploadAt || remoteUploadAge < 8000) {
           if (Date.now() - lastDiagnosticAt >= 10000) {
             lastDiagnosticAt = Date.now();
@@ -5025,6 +6108,13 @@ export class BrowserManager {
                 elapsed: Date.now() - start, remoteUploadAt, remoteUploadAge,
               }),
             );
+          }
+          if (partActivity) {
+            const watch = await observeProgress({
+              activity: true,
+              phase: "uploading",
+            });
+            if (!watch.keepWaiting) return false;
           }
           await sleep(1000);
           continue;
@@ -5061,7 +6151,7 @@ export class BrowserManager {
           for (const textNode of nodes.filter(
             (node) =>
               node.nodeName === "#text" &&
-              /^(发布|发表)$/.test((node.nodeValue || "").trim()),
+              weixinPublishTexts.includes((node.nodeValue || "").trim()),
           )) {
             let current: (typeof nodes)[number] | undefined = textNode;
             for (let depth = 0; current && depth < 8; depth++) {
@@ -5111,6 +6201,37 @@ export class BrowserManager {
             }
             if (publish) break;
           }
+          const skippedParents = new Set([
+            "SCRIPT",
+            "STYLE",
+            "NOSCRIPT",
+            "TEMPLATE",
+            "HEAD",
+          ]);
+          const flattenedText = nodes
+            .filter((node) => node.nodeName === "#text" && node.nodeValue)
+            .filter((node) => {
+              let current: (typeof nodes)[number] | undefined = node;
+              for (let depth = 0; current && depth < 30; depth++) {
+                if (skippedParents.has((current.nodeName || "").toUpperCase()))
+                  return false;
+                current = current.parentId
+                  ? byId.get(current.parentId)
+                  : undefined;
+              }
+              return true;
+            })
+            .map((node) => (node.nodeValue || "").trim())
+            .filter(Boolean)
+            .join("\n")
+            .slice(-20000);
+          if (!text) {
+            const pageText = await wc
+              .executeJavaScript("document.body?.innerText || ''")
+              .catch(() => "");
+            text = String(pageText || "");
+          }
+          if (!text) text = flattenedText;
           if (publishNodeId) {
             await wc.debugger.sendCommand("DOM.scrollIntoViewIfNeeded", {
               nodeId: publishNodeId,
@@ -5131,7 +6252,7 @@ export class BrowserManager {
               ),
             });
           }
-          const uploading = /上传中|正在上传|转码中|上传进度|处理中/.test(text);
+          const uploading = weixinUploadingRe.test(text);
           const uploaded = true;
           if (Date.now() - lastDiagnosticAt >= 10000) {
             lastDiagnosticAt = Date.now();
@@ -5154,22 +6275,104 @@ export class BrowserManager {
             this.weixinPublishPoints.has(wc.id)
           )
             return true;
+          const progressSample = parseUploadProgressSample(
+            [text, flattenedText].filter(Boolean).join("\n").slice(-40000),
+          );
+          if (partActivity) {
+            progressSample.activity = true;
+            progressSample.phase =
+              progressSample.phase === "processing" ? "processing" : "uploading";
+          }
+          const watch = await observeProgress(progressSample);
+          if (!watch.keepWaiting) return false;
         } catch (error) {
           await writeBrowserLog("weixin-publish-ready-error " + String(error));
+          if (partActivity) {
+            const watch = await observeProgress({
+              activity: true,
+              phase: "uploading",
+            });
+            if (!watch.keepWaiting) return false;
+          }
         }
         await sleep(1500);
         continue;
       }
-      const state = await wc.executeJavaScript(
-        "(()=>{const visible=e=>!!e&&e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';const roots=[document],nodes=[];for(let i=0;i<roots.length;i++){for(const e of roots[i].querySelectorAll('*')){nodes.push(e);if(e.shadowRoot)roots.push(e.shadowRoot)}}const text=roots.map(root=>root===document?(document.body?.innerText||''):(root.textContent||'')).join(' ');const buttons=nodes.filter(e=>e.matches?.('button,[role=button],div,span')&&visible(e));const videos=nodes.filter(e=>e.tagName==='VIDEO');const challenge=/扫码登录|验证码|安全验证|重新登录/.test(text);const uploading=/上传中|正在上传|转码中|上传进度|文件上传中|处理中/.test(text);const failed=/上传失败|重新上传并/.test(text)&&!/上传成功/.test(text);const publish=buttons.some(b=>/^(发布|立即发布|确认发布|投稿|立即投稿|提交发布|发表)$/.test((b.textContent||'').trim())&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'&&!String(b.className||'').includes('disabled'));const videoReady=videos.some(v=>(v.currentSrc||v.src||'').includes('finder.video.qq.com')||(Number.isFinite(v.duration)&&v.duration>0&&v.readyState>=1));const uploaded=!failed&&(videoReady||/上传成功|上传完成|视频文件|重新上传|更换视频|移除视频|视频上传信息|封面预览/.test(text));const douyinBusy=/上传过程中|文件解析中|文件解析|解析中|上传中|正在上传|转码中|上传进度|文件上传中/.test(text);return{challenge,uploading,failed,publish,uploaded,videoReady,douyinBusy,text:text.slice(-20000),url:location.href}})()",
-      );
+      if (platform === "kuaishou") {
+        const verifyPending =
+          await this.kuaishouIdentityVerificationPending(wc);
+        if (verifyPending) {
+          if (!kuaishouVerifySince) {
+            kuaishouVerifySince = Date.now();
+            kuaishouVerifySurfaceAt = Date.now();
+            await writeBrowserLog("kuaishou-identity-verification-required");
+            await this.setKuaishouVerificationNotice(wc, true);
+            this.surfaceAutomationWindowForVerification(
+              wc,
+              "MultiPublish - 快手手机号验证",
+            );
+            await onNotice?.(
+              "manual_required",
+              "快手要求手机号验证：请在弹出的窗口中完成短信验证（需本人操作），验证通过后会自动继续上传",
+            );
+          } else if (Date.now() - kuaishouVerifySurfaceAt >= 30000) {
+            kuaishouVerifySurfaceAt = Date.now();
+            this.surfaceAutomationWindowForVerification(
+              wc,
+              "MultiPublish - 快手手机号验证",
+              true,
+            );
+          }
+          if (Date.now() - kuaishouVerifySince >= kuaishouVerifyWaitLimit)
+            throw new Error(
+              "快手要求手机号验证，等待完成验证超时（需本人输入短信验证码；请点重新发布并在弹出的窗口中完成验证）",
+            );
+          await sleep(1500);
+          continue;
+        }
+        if (kuaishouVerifySince) {
+          const verifyElapsed = Date.now() - kuaishouVerifySince;
+          tracker.extendForVerification(verifyElapsed);
+          await writeBrowserLog(
+            "kuaishou-identity-verification-cleared elapsed=" +
+              String(verifyElapsed),
+          );
+          kuaishouVerifySince = 0;
+          kuaishouVerifySurfaceAt = 0;
+          await this.setKuaishouVerificationNotice(wc, false);
+          this.restoreAutomationWindowAfterVerification(wc);
+          await this.flushVerificationSession(wc);
+          await onNotice?.(
+            "uploading",
+            "快手手机号验证已完成，继续上传视频…",
+          );
+        }
+      }
+      const state = await wc.executeJavaScript(readyStateScript);
       if (state.challenge) throw new Error("平台要求登录或安全验证");
       if (
         platform === "xiaohongshu" &&
         state.publish &&
-        /视频文件|重新上传|检测为高清视频/.test(state.text)
+        xhsReadyRe.test(state.text)
       )
         return true;
+      const parsedProgress = parseUploadProgressSample(String(state.text || ""));
+      const reachedFullUpload =
+        (typeof parsedProgress.percent === "number" &&
+          parsedProgress.percent >= 100) ||
+        (tracker.latest?.percent !== undefined &&
+          tracker.latest.percent >= 100);
+      const progressSample: UploadProgressSample = {
+        ...parsedProgress,
+        phase:
+          parsedProgress.phase === "processing" ||
+          (reachedFullUpload &&
+            state.uploaded &&
+            !state.uploading &&
+            !state.douyinBusy)
+            ? "processing"
+            : "uploading",
+      };
       // 抖音：必须同时满足 无"上传中"字样 才能点发布。预览视频元素在
       // 本地渲染后就有 duration，uploaded 会提前为 true；若不等上传完成
       // 就点发布，平台会静默忽略（2026-11-04 两批实证：clicked=true 但
@@ -5219,6 +6422,8 @@ export class BrowserManager {
         if (state.douyinBusy && state.videoReady) {
           if (!douyinBusySince) douyinBusySince = Date.now();
           if (Date.now() - douyinBusySince < 180000) {
+            const watch = await observeProgress(progressSample);
+            if (!watch.keepWaiting) return false;
             await sleep(1500);
             continue;
           }
@@ -5251,6 +6456,8 @@ export class BrowserManager {
           (state.videoReady || noVideoGraceOver)
         )
           return true;
+        const douyinWatch = await observeProgress(progressSample);
+        if (!douyinWatch.keepWaiting) return false;
         await sleep(1500);
         continue;
       }
@@ -5269,7 +6476,7 @@ export class BrowserManager {
         if (state.failed) {
           const recovered = await this.clickButtonByText(
             wc,
-            ["继续上传", "重新上传"],
+            toutiaoRetryWords,
             false,
             true,
           );
@@ -5277,18 +6484,26 @@ export class BrowserManager {
             "toutiao-upload-retry " +
               JSON.stringify({ recovered, elapsed: Date.now() - start }),
           );
+          if (recovered) tracker.markRetry({ freshBase: false });
+          else {
+            const watch = await observeProgress(progressSample);
+            if (!watch.keepWaiting) return false;
+          }
           await sleep(3000);
           continue;
         }
         if (
           state.publish &&
           !state.uploading &&
-          /上传成功/.test(state.text)
+          toutiaoSuccessRe.test(state.text)
         )
           return true;
       }
+      const watch = await observeProgress(progressSample);
+      if (!watch.keepWaiting) return false;
       await sleep(1500);
     }
+    await observeProgress({});
     return false;
   }
   private async verifyPublishedTitle(
@@ -5358,11 +6573,16 @@ export class BrowserManager {
       });
       await sleep(7000);
       if (platform === "xiaohongshu" && !/note-manager/.test(wc.getURL())) {
-        const opened = await this.clickSmallestByText(wc, "笔记管理");
+        const opened = await this.clickSmallestByText(
+          wc,
+          getKeywords("xiaohongshu", "verifyNotesEntries"),
+        );
         if (!opened) {
           const href = await wc
             .executeJavaScript(
-              "(()=>{const link=[...document.querySelectorAll('a')].find(e=>(e.textContent||'').trim()==='笔记管理');return link?.href||''})()",
+              "(()=>{const entries=" +
+                kwJson("xiaohongshu", "verifyNotesEntries") +
+                ";const link=[...document.querySelectorAll('a')].find(e=>entries.includes((e.textContent||'').trim()));return link?.href||''})()",
             )
             .catch(() => "");
           if (href) await wc.loadURL(href);
@@ -5370,7 +6590,10 @@ export class BrowserManager {
         await sleep(5000);
       }
       if (platform === "kuaishou" || platform === "douyin") {
-        await this.clickSmallestByText(wc, "已发布");
+        await this.clickSmallestByText(
+          wc,
+          getKeywords(platform, "verifyPublishedTabs"),
+        );
         await sleep(4000);
       }
       const pollUntil = Math.min(start + timeout, Date.now() + 45000);
@@ -5405,10 +6628,12 @@ export class BrowserManager {
             return { ok: true, url: wc.getURL() };
           }
         }
+        const snapshotScript =
+          "(()=>{const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const text=((document.body?.innerText||'')+' '+all(document).map(e=>e.shadowRoot?(e.shadowRoot.innerText||e.shadowRoot.textContent||''):'').join(' ')).slice(0,120000);return{url:location.href,text,login:new RegExp(" +
+          kwSrcJson(platform, "verifyLoginWords") +
+          ").test(text)||location.pathname.includes('/login')||location.pathname.includes('/auth')}})()";
         const snapshot = await wc
-          .executeJavaScript(
-            "(()=>{const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const text=((document.body?.innerText||'')+' '+all(document).map(e=>e.shadowRoot?(e.shadowRoot.innerText||e.shadowRoot.textContent||''):'').join(' ')).slice(0,120000);return{url:location.href,text,login:/扫码登录|手机号登录|验证码登录|短信登录|密码登录|立即登录/.test(text)||location.pathname.includes('/login')||location.pathname.includes('/auth')}})()",
-          )
+          .executeJavaScript(snapshotScript)
           .catch(() => ({ url: wc.getURL(), text: "", login: false }));
         lastUrl = snapshot.url;
         lastSnapshot = snapshot.text;
@@ -5516,7 +6741,9 @@ export class BrowserManager {
         .executeJavaScript(
           "(()=>{const norm=s=>(s||'').normalize('NFKC').replace(/[\\s\\u200b\\u200c\\u200d\\ufeff]+/g,'').toLowerCase();const want=norm(" +
             JSON.stringify(expected) +
-            ");const vis=e=>!!e&&e.getClientRects?.().length>0;const links=[...document.querySelectorAll('div,span,p,a,button')].filter(vis).filter(e=>e.childElementCount<=1&&(e.textContent||'').trim()==='删除作品');for(const el of links){let card=null;let cur=el;for(let i=0;i<14&&cur;i++){cur=cur.parentElement;if(cur&&norm(cur.innerText).includes(want)){card=cur;break}}if(card){const r=el.getBoundingClientRect();return{found:true,x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),card:(card.innerText||'').slice(0,120),works:(document.body.innerText.match(/作品 \\((\\d+)\\)/)||[])[1]||''}}}return{found:false,works:(document.body.innerText.match(/作品 \\((\\d+)\\)/)||[])[1]||''}})()",
+            ");const deleteWords=" +
+            kwJson("douyin", "deleteEntryWords") +
+            ";const vis=e=>!!e&&e.getClientRects?.().length>0;const links=[...document.querySelectorAll('div,span,p,a,button')].filter(vis).filter(e=>e.childElementCount<=1&&deleteWords.includes((e.textContent||'').trim()));for(const el of links){let card=null;let cur=el;for(let i=0;i<14&&cur;i++){cur=cur.parentElement;if(cur&&norm(cur.innerText).includes(want)){card=cur;break}}if(card){const r=el.getBoundingClientRect();return{found:true,x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),card:(card.innerText||'').slice(0,120),works:(document.body.innerText.match(/作品 \\((\\d+)\\)/)||[])[1]||''}}}return{found:false,works:(document.body.innerText.match(/作品 \\((\\d+)\\)/)||[])[1]||''}})()",
         )
         .catch(() => ({ found: false, works: "" }));
       if (!located?.found) {
@@ -5571,7 +6798,9 @@ export class BrowserManager {
         await sleep(1500);
         const button = await wc
           .executeJavaScript(
-            "(()=>{const vis=e=>!!e&&e.getClientRects?.().length>0;const candidates=[...document.querySelectorAll('button,[role=button],div,span')].filter(vis).filter(e=>{const t=(e.textContent||'').trim();return t.length<=6&&/^(确认删除|确认|确定|删除)$/.test(t)});if(!candidates.length)return null;const el=candidates[candidates.length-1];const r=el.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),text:(el.textContent||'').trim()}})()",
+            "(()=>{const confirmRe=new RegExp(" +
+              kwExactSrcJson("douyin", "deleteConfirmButtons") +
+              ");const vis=e=>!!e&&e.getClientRects?.().length>0;const candidates=[...document.querySelectorAll('button,[role=button],div,span')].filter(vis).filter(e=>{const t=(e.textContent||'').trim();return t.length<=6&&confirmRe.test(t)});if(!candidates.length)return null;const el=candidates[candidates.length-1];const r=el.getBoundingClientRect();return{x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),text:(el.textContent||'').trim()}})()",
           )
           .catch(() => null);
         if (!button) continue;
@@ -5660,24 +6889,23 @@ export class BrowserManager {
   ): Promise<Record<string, unknown>> {
     const result: Record<string, unknown> = { platform, title };
     const backUrl = wc.getURL();
-    // 各平台编辑入口的文案：抖音"编辑作品"、小红书"编辑"、视频号"编辑"
-    const entryPattern =
-      platform === "douyin"
-        ? /^(编辑作品|编辑)$/
-        : platform === "weixin"
-          ? /^(编辑|编辑作品|编辑动态)$/
-          : /^(编辑|编辑笔记|编辑作品)$/;
+    // 各平台编辑入口的文案（默认/覆盖见关键词表 verifyEditEntries）
+    const entryWordsJson = kwJson(platform, "verifyEditEntries");
+    const originalWordsJson = kwJson(platform, "originalWord");
+    const originalBodySrc = kwSrcJson(platform, "originalBodyWords");
+    const originalSnippetSrc = kwSrcJson(platform, "originalSnippetWords");
     try {
       // 在管理页找到目标作品的编辑入口并进入编辑页
       const opened = await wc
         .executeJavaScript(
           `(()=>{const visible=e=>!!e&&e.getClientRects&&e.getClientRects().length>0;
             const title=${JSON.stringify(title)};
+            const entryWords=${entryWordsJson};
             const rows=[...document.querySelectorAll('*')].filter(e=>visible(e)&&(e.textContent||'').trim()===title);
             for(const row of rows){
               let scope=row;
               for(let i=0;i<8&&scope;i++){
-                const edit=[...scope.querySelectorAll('a,span,div,button')].find(e=>visible(e)&&${JSON.stringify(entryPattern.source)}.split('|').map(p=>new RegExp('^(?:'+p+')$')).some(re=>re.test((e.textContent||'').trim())));
+                const edit=[...scope.querySelectorAll('a,span,div,button')].find(e=>visible(e)&&entryWords.includes((e.textContent||'').trim()));
                 if(edit){const href=edit.closest('a')?.href||'';if(href)return href;(edit.closest('button')||edit).click();return 'clicked';}
                 scope=scope.parentElement;
               }
@@ -5694,7 +6922,10 @@ export class BrowserManager {
       result.url = wc.getURL();
       // 抖音的"编辑作品"是弹窗、小红书是整页：主 frame + 全部子 frame 一起扫
       const stateScript = `(()=>{const visible=e=>!!e&&e.getClientRects&&e.getClientRects().length>0;
-        const labels=[...document.querySelectorAll('*')].filter(e=>visible(e)&&!/ /.test((e.textContent||'').trim())&&/原创/.test((e.textContent||'').trim())&&(e.textContent||'').trim().length<=12);
+        const originalWords=${originalWordsJson};
+        const bodyHasOriginal=new RegExp(${originalBodySrc});
+        const snippetLine=new RegExp(${originalSnippetSrc});
+        const labels=[...document.querySelectorAll('*')].filter(e=>visible(e)&&!/ /.test((e.textContent||'').trim())&&originalWords.some(w=>(e.textContent||'').trim().includes(w))&&(e.textContent||'').trim().length<=12);
         const out=labels.slice(0,8).map(l=>{
           let scope=l;
           for(let i=0;i<5&&scope;i++){
@@ -5705,7 +6936,7 @@ export class BrowserManager {
           return{label:(l.textContent||'').trim(),checked:null,html:(l.outerHTML||'').slice(0,220)};
         });
         const body=(document.body?.innerText||'');
-        return{url:location.href,labels:out,bodyHasOriginal:/声明原创|原创声明|标记为原创|作品声明/.test(body),snippet:body.split('\\n').filter(line=>/原创|声明/.test(line)).slice(0,12)};})()`;
+        return{url:location.href,labels:out,bodyHasOriginal:bodyHasOriginal.test(body),snippet:body.split('\\n').filter(line=>snippetLine.test(line)).slice(0,12)};})()`;
       const frames = [wc.mainFrame, ...wc.mainFrame.framesInSubtree];
       const states = await Promise.all(
         frames.map((frame) =>
@@ -5731,6 +6962,7 @@ export class BrowserManager {
     wc: Electron.WebContents,
     platform: Account["platform"],
     timeout: number,
+    onNotice?: (status: TaskStatus, message: string) => Promise<void> | void,
   ) {
     const patterns: Partial<Record<Account["platform"], RegExp>> = {
       douyin: /creator-micro\/content\/manage/,
@@ -5741,11 +6973,18 @@ export class BrowserManager {
       bilibili: /platform\/upload\/video\/(success|manage)/,
     };
     const start = Date.now();
+    let deadline = start + timeout;
+    let kuaishouVerifySince = 0;
+    let kuaishouVerifySurfaceAt = 0;
+    const kuaishouVerifyWaitLimit = 10 * 60 * 1000;
     let challengeSeen = false,
       challengeEvidence = "",
       lastChallenge = "",
       challengeRequested = false;
-    while (Date.now() - start < timeout) {
+    while (
+      Date.now() < deadline ||
+      (platform === "kuaishou" && kuaishouVerifySince > 0)
+    ) {
       const url = wc.getURL();
       if (platform === "weixin") {
         const postCreate = this.weixinPostCreateResults.get(wc.id);
@@ -5778,9 +7017,72 @@ export class BrowserManager {
         await sleep(2000);
         continue;
       }
-      const state = await wc.executeJavaScript(
-        "(()=>{const text=(document.body?.innerText||'').slice(-12000);const success=/\u53d1\u5e03\u6210\u529f|\u6295\u7a3f\u6210\u529f|\u7a3f\u4ef6\u6295\u9012\u6210\u529f|\u53d1\u8868\u6210\u529f|\u4f5c\u54c1\u53d1\u5e03\u6210\u529f|\u63d0\u4ea4\u6210\u529f|\u5df2\u53d1\u5e03/.test(text);const visible=e=>!!e&&e.offsetParent!==null;const challengeTexts=[...document.querySelectorAll('div,span,p,h1,h2,h3,button')].filter(visible).map(e=>(e.textContent||'').trim()).filter(value=>value&&value.length<240&&/验证码|安全验证|扫码验证|手机验证|短信验证|完成验证|请输入.*位.*验证码/.test(value));const challengeText=challengeTexts.sort((a,b)=>a.length-b.length)[0]||'';const smsChallenge=/请完成短信验证|短信验证码|获取验证码/.test(text)&&!!document.querySelector('input.sms-cell');const challenge=!!challengeText||smsChallenge;const failed=/发布失败|投稿失败|上传失败|提交失败/.test(text);return{success,challenge,challengeText:challengeText||(smsChallenge?'请完成短信验证':''),failed,text:text.slice(-500)}})()",
-      );
+      if (platform === "kuaishou") {
+        const verifyPending =
+          await this.kuaishouIdentityVerificationPending(wc);
+        if (verifyPending) {
+          if (!kuaishouVerifySince) {
+            kuaishouVerifySince = Date.now();
+            kuaishouVerifySurfaceAt = Date.now();
+            await writeBrowserLog("kuaishou-publish-verification-required");
+            await this.setKuaishouVerificationNotice(wc, true);
+            this.surfaceAutomationWindowForVerification(
+              wc,
+              "MultiPublish - 快手手机号验证",
+            );
+            await onNotice?.(
+              "manual_required",
+              "快手要求手机号验证：请在弹出的窗口中完成短信验证（需本人操作），验证通过后会自动继续发布",
+            );
+          } else if (Date.now() - kuaishouVerifySurfaceAt >= 30000) {
+            kuaishouVerifySurfaceAt = Date.now();
+            this.surfaceAutomationWindowForVerification(
+              wc,
+              "MultiPublish - 快手手机号验证",
+              true,
+            );
+          }
+          if (Date.now() - kuaishouVerifySince >= kuaishouVerifyWaitLimit)
+            throw new Error(
+              "快手要求手机号验证，等待完成验证超时（需本人输入短信验证码；请点重新发布并在弹出的窗口中完成验证）",
+            );
+          await sleep(1500);
+          continue;
+        }
+        if (kuaishouVerifySince) {
+          const verifyElapsed = Date.now() - kuaishouVerifySince;
+          deadline += verifyElapsed;
+          await writeBrowserLog(
+            "kuaishou-publish-verification-cleared elapsed=" +
+              String(verifyElapsed),
+          );
+          kuaishouVerifySince = 0;
+          kuaishouVerifySurfaceAt = 0;
+          await this.setKuaishouVerificationNotice(wc, false);
+          this.restoreAutomationWindowAfterVerification(wc);
+          await this.flushVerificationSession(wc);
+          await onNotice?.(
+            "publishing",
+            "快手手机号验证已完成，继续提交发布…",
+          );
+        }
+      }
+      const resultStateScript =
+        "(()=>{const successRe=new RegExp(" +
+        kwSrcJson(platform, "successWords") +
+        ");const challengeWords=" +
+        kwJson(platform, "challengeWords") +
+        ";const smsWords=" +
+        kwJson(platform, "smsChallengeWords") +
+        ";const failedRe=new RegExp(" +
+        kwSrcJson(platform, "failedWords") +
+        ");const text=(document.body?.innerText||'').slice(-12000);const success=successRe.test(text);const visible=e=>!!e&&e.offsetParent!==null;const challengeTexts=[...document.querySelectorAll('div,span,p,h1,h2,h3,button')].filter(visible).map(e=>(e.textContent||'').trim()).filter(value=>value&&value.length<240&&challengeWords.some(w=>value.includes(w)));const challengeText=challengeTexts.sort((a,b)=>a.length-b.length)[0]||'';const smsChallenge=smsWords.some(w=>text.includes(w))&&!!document.querySelector('input.sms-cell');const challenge=!!challengeText||smsChallenge;const failed=failedRe.test(text);return{success,challenge,challengeText:challengeText||(smsChallenge?" +
+        JSON.stringify(
+          getKeywords(platform, "smsChallengeLabel")[0] || "",
+        ) +
+        ":'')" +
+        ",failed,text:text.slice(-500)}})()";
+      const state = await wc.executeJavaScript(resultStateScript);
       if (state.challenge) {
         challengeSeen = true;
         lastChallenge = state.challengeText || "";
@@ -5791,7 +7093,9 @@ export class BrowserManager {
         if (!challengeRequested) {
           challengeRequested = await wc
             .executeJavaScript(
-              "(()=>{const button=[...document.querySelectorAll('button,div,span')].find(e=>e.offsetParent!==null&&(e.textContent||'').trim()==='获取验证码');if(!button)return false;(button.closest('button')||button).click();return true})()",
+              "(()=>{const codeWords=" +
+                kwJson(platform, "getCodeButtons") +
+                ";const button=[...document.querySelectorAll('button,div,span')].find(e=>e.offsetParent!==null&&codeWords.includes((e.textContent||'').trim()));if(!button)return false;(button.closest('button')||button).click();return true})()",
             )
             .catch(() => false);
         }
@@ -5826,7 +7130,7 @@ export class BrowserManager {
       await sleep(2000);
     }
     const isSms =
-      /短信验证|短信验证码/.test(lastChallenge) ||
+      getKeywordRegex(platform, "smsMarks").test(lastChallenge) ||
       (platform === "bilibili" && challengeSeen);
     return {
       success: false,
@@ -5857,9 +7161,11 @@ export class BrowserManager {
     if (loginConfig) return evaluatePluginLogin(wc, loginConfig);
     const plugin = getBuiltinPlatformPlugin(account.platform);
     try {
-      const base = (await wc.executeJavaScript(
-        "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const bodyText=document.body?.innerText||'';const text=bodyText.slice(0,12000);const selectors=['[class*=user-name]','[class*=username]','[class*=nickname]','[class*=account-name]','[class*=userName]','[class*=nickName]'];let name='';for(const selector of selectors){const node=[...document.querySelectorAll(selector)].find(visible);const value=node?.textContent?.trim();if(value&&value.length>1&&value.length<40){name=value;break}}const loginRoots=[...document.querySelectorAll('main#login-form,.login-box-container,[class*=login-box],[class*=login-container],[class*=qrcode],[class*=qr-code]')].filter(visible);const visibleLogin=loginRoots.length>0||[...document.querySelectorAll('img[alt*=qrcode i],img[src*=qrcode i]')].some(visible);const loginText=/扫码登录|手机号登录|验证码登录|QQ登录|微信登录|APP扫一扫登录/.test(text);return{name,visibleLogin,loginText,text}})()",
-      )) as {
+      const loginStateScript =
+        "(()=>{const visible=e=>!!e&&e.offsetParent!==null;const bodyText=document.body?.innerText||'';const text=bodyText.slice(0,12000);const selectors=['[class*=user-name]','[class*=username]','[class*=nickname]','[class*=account-name]','[class*=userName]','[class*=nickName]'];let name='';for(const selector of selectors){const node=[...document.querySelectorAll(selector)].find(visible);const value=node?.textContent?.trim();if(value&&value.length>1&&value.length<40){name=value;break}}const loginRoots=[...document.querySelectorAll('main#login-form,.login-box-container,[class*=login-box],[class*=login-container],[class*=qrcode],[class*=qr-code]')].filter(visible);const visibleLogin=loginRoots.length>0||[...document.querySelectorAll('img[alt*=qrcode i],img[src*=qrcode i]')].some(visible);const loginText=new RegExp(" +
+        kwSrcJson(account.platform, "loginTextWords") +
+        ").test(text);return{name,visibleLogin,loginText,text}})()";
+      const base = (await wc.executeJavaScript(loginStateScript)) as {
         name: string;
         visibleLogin: boolean;
         loginText: boolean;
