@@ -6,6 +6,8 @@ import type {
   AppUpdateProgress,
   BrowserBounds,
   ContentType,
+  PluginSourceInfo,
+  PluginSourceInput,
   PluginUpdateCheckResult,
   PluginUpdateRunResult,
   PublishDraft,
@@ -56,10 +58,26 @@ contextBridge.exposeInMainWorld("multiPublish", {
     ipcRenderer.invoke("plugins:reset-builtin", id),
   exportBuiltinPlugin: (id: string) =>
     ipcRenderer.invoke("plugins:export-builtin", id),
-  checkPluginUpdates: (): Promise<PluginUpdateCheckResult> =>
-    ipcRenderer.invoke("plugins:check-updates"),
-  updateRemotePlugins: (ids?: string[]): Promise<PluginUpdateRunResult> =>
-    ipcRenderer.invoke("plugins:update-remote", ids),
+  checkPluginUpdates: (sourceId?: string): Promise<PluginUpdateCheckResult> =>
+    ipcRenderer.invoke("plugins:check-updates", sourceId),
+  updateRemotePlugins: (
+    ids?: string[],
+    sourceId?: string,
+  ): Promise<PluginUpdateRunResult> =>
+    ipcRenderer.invoke("plugins:update-remote", ids, sourceId),
+  importPluginsFromSource: (
+    sourceId?: string,
+    ids?: string[],
+  ): Promise<PluginUpdateRunResult> =>
+    ipcRenderer.invoke("plugins:import-from-source", sourceId, ids),
+  listPluginSources: (): Promise<PluginSourceInfo[]> =>
+    ipcRenderer.invoke("plugins:sources-list"),
+  addPluginSource: (input: PluginSourceInput): Promise<PluginSourceInfo> =>
+    ipcRenderer.invoke("plugins:sources-add", input),
+  removePluginSource: (id: string): Promise<void> =>
+    ipcRenderer.invoke("plugins:sources-remove", id),
+  pickPluginSourceDir: (): Promise<string | null> =>
+    ipcRenderer.invoke("plugins:sources-pick-dir"),
   addAccount: (x: AccountInput) => ipcRenderer.invoke("account:add", x),
   removeAccount: (id: string) => ipcRenderer.invoke("account:remove", id),
   setAccountSelection: (type: ContentType, accountIds: string[]) =>

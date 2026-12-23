@@ -92,10 +92,35 @@ export function registerIpc(service: AppService, context: IpcContext): void {
   ipcMain.handle("data:recovery", () => service.getRecovery());
   ipcMain.handle("pageVersions:get", () => service.getPageVersions());
   ipcMain.handle("pageVersions:check", () => service.checkPageVersions());
-  ipcMain.handle("plugins:check-updates", () => service.checkPluginUpdates());
-  ipcMain.handle("plugins:update-remote", (_e, ids?: unknown) =>
-    service.updateRemotePlugins(ids),
+  ipcMain.handle("plugins:check-updates", (_e, sourceId?: unknown) =>
+    service.checkPluginUpdates(sourceId),
   );
+  ipcMain.handle(
+    "plugins:update-remote",
+    (_e, ids?: unknown, sourceId?: unknown) =>
+      service.updateRemotePlugins(ids, sourceId),
+  );
+  ipcMain.handle(
+    "plugins:import-from-source",
+    (_e, sourceId?: unknown, ids?: unknown) =>
+      service.importPluginsFromSource(sourceId, ids),
+  );
+  ipcMain.handle("plugins:sources-list", () => service.listPluginSources());
+  ipcMain.handle("plugins:sources-add", (_e, input: unknown) =>
+    service.addPluginSource(input),
+  );
+  ipcMain.handle("plugins:sources-remove", (_e, id: unknown) =>
+    service.removePluginSource(id),
+  );
+  ipcMain.handle("plugins:sources-pick-dir", async (): Promise<string | null> => {
+    const parent = win();
+    if (!parent) return null;
+    const result = await dialog.showOpenDialog(parent, {
+      title: "选择本地插件库目录",
+      properties: ["openDirectory"],
+    });
+    return result.canceled ? null : result.filePaths[0] ?? null;
+  });
   ipcMain.handle("plugins:list", () => service.getPluginsSnapshot());
   ipcMain.handle("plugins:reload", () => service.reloadPlugins());
   ipcMain.handle("plugins:open-dir", async () => {

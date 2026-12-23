@@ -341,11 +341,17 @@ test("tools/call 只读工具与参数校验", async () => {
   assert.equal(reloaded.ok, true);
   assert.equal(reloaded.platforms.length, 2);
 
-  const pluginUpdates = toolJson<{ ok: boolean; error?: string }>(
-    await client.request("tools/call", { name: "check_plugin_updates" }),
-  );
+  const pluginUpdates = toolJson<{
+    ok: boolean;
+    unavailable?: boolean;
+    error?: string;
+  }>(await client.request("tools/call", { name: "check_plugin_updates" }));
   assert.equal(pluginUpdates.ok, false);
-  assert.match(pluginUpdates.error ?? "", /资源不存在（404）/);
+  assert.equal(pluginUpdates.unavailable, true);
+  assert.match(
+    pluginUpdates.error ?? "",
+    /插件仓库尚未创建或尚未发布插件版本/,
+  );
   assert.equal(
     toolErrorText(
       await client.request("tools/call", { name: "check_page_versions" }),

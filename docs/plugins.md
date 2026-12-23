@@ -254,16 +254,26 @@ v1 插件只支持线性步骤；需要条件分支、重试、人工门禁（�
 
 验真时若被重定向到登录页（`login.loggedOutPathPattern` 或默认登录路径正则），任务会结束为 `manual_required` 并提示重新登录。
 
-## 插件仓库与在线更新
+## 插件库与在线更新
 
-自定义插件、海外预设插件（`tiktok`、`youtube-shorts`、`instagram-reels`）与内置 7 个平台（v2 基础清单及后续 v2 配方）均支持从独立插件仓库检查并在线更新，与软件本体更新互不影响：
+自定义插件、海外预设插件（`tiktok`、`youtube-shorts`、`instagram-reels`）与内置 7 个平台（v2 基础清单及后续 v2 配方）支持从多个插件库检查更新和导入自建插件，与软件本体更新互不影响。
 
-- **插件仓库**：`dawn-zeta/MultiPublish-Plugins`（可通过环境变量 `MULTIPUBLISH_PLUGIN_REPO` 覆盖为 `owner/repo`）。
-- **Release 约定**：只读取 `releases.atom` 中 tag 以 `plugins-` 开头的最新正式 Release（如 `plugins-2026.12.23`），带 `-alpha` / `-beta` / `-rc` / `-pre` / `-dev` / `-draft` / `-test` 后缀的预发布会被跳过；不调用 GitHub API、不依赖 raw.githubusercontent.com，不受 API 限流影响。也可用环境变量 `MULTIPUBLISH_PLUGIN_FEED_URL` 直接指定订阅地址。
-- **Release 资产**：每个插件 Release 需上传 `index.json` 与各插件 JSON 文件（文件名与索引中的 `file` 一致，例如 `example-video.json`）。
-- **切勿把插件 Release 发布到软件仓库 `dawn-zeta/MultiPublish`**：软件更新解析该仓库的 Atom 订阅，非 `v*` 插件 tag 会被旧版更新逻辑误判。
+### 插件库来源
 
-`index.json` 格式（所有字段严格校验，未知字段会报错）：
+- **官方插件库**始终存在且不可移除（`id: "official"`，仓库为 `dawn-zeta/MultiPublish-Plugins`，可通过环境变量 `MULTIPUBLISH_PLUGIN_REPO` 覆盖为 `owner/repo`）。也可用 `MULTIPUBLISH_PLUGIN_FEED_URL` 直接指定官方订阅地址。
+- 在「添加账号」弹窗的插件管理区可通过插件库下拉框切换来源，点击 **添加插件库** 新增自定义来源，已添加的非官方来源可点击 **移除插件库** 删除。自定义来源持久化在用户数据目录根部的 `plugin-sources.json`（`schemaVersion: 1`），重复的类型 + 地址会被拒绝。
+- 支持三类自定义来源：
+
+| 类型 | 填写方式 | 加载规则 |
+| --- | --- | --- |
+| GitHub Release（`github`） | `owner/repo` 或 `https://github.com/owner/repo`（可带 `.git` 或尾斜杠） | 读取该仓库的 `releases.atom`，只取 tag 以 `plugins-` 开头的最新正式 Release，要求 Release 资产包含 `index.json` 与各插件 JSON；预发布 tag 规则与官方库一致。 |
+| Git 仓库（`git`） | `https://`、`http://`、`ssh://`、`git://`、`file://` 地址，或 `git@host:owner/repo.git` | 浅克隆（`--depth 1 --no-tags`）到用户数据目录 `plugin-source-cache/<来源id>` 并保留原始换行，要求仓库根目录存在 `index.json`；再次检查时对缓存执行 `fetch` + `reset --hard FETCH_HEAD` 拉取最新提交。 |
+| 本地目录（`local`） | 本机目录绝对或相对路径，也可在界面点击 **选择目录** | 目录存在 `index.json` 时严格按索引读取；没有 `index.json` 时扫描目录内 `*.json`，自动为合法插件且声明 `version` 的文件生成索引（跳过无效 JSON、未声明版本、非 v2 的内置平台和重复 id），修改文件后无需重启即可重新检查。 |
+
+- 地址安全限制：GitHub 地址不能包含账号、密码或令牌；Git HTTPS/HTTP 地址不能内嵌用户名、密码或令牌（请使用系统 Git 凭据管理器）；含控制字符的地址会被拒绝。Git 命令使用 `GIT_TERMINAL_PROMPT=0`、`GCM_INTERACTIVE=never`，不会弹出交互式认证。
+- 本地目录缺失、路径不是目录、`index.json` 校验失败、Git 仓库缺少 `index.json` 等情况都会返回明确中文错误。
+
+`index.json` 格式（官方库、GitHub Release、Git 仓库与本地目录的索引通用，所有字段严格校验，未知字段会报错）：
 
 ```json
 {
@@ -282,16 +292,22 @@ v1 插件只支持线性步骤；需要条件分支、重试、人工门禁（�
 }
 ```
 
+- 官方库 Release 约定：只读取 `releases.atom` 中 tag 以 `plugins-` 开头的最新正式 Release（如 `plugins-2026.12.23`），带 `-alpha` / `-beta` / `-rc` / `-pre` / `-dev` / `-draft` / `-test` 后缀的预发布会被跳过；不调用 GitHub API、不依赖 raw.githubusercontent.com，不受 API 限流影响。每个插件 Release 需上传 `index.json` 与各插件 JSON 文件（文件名与索引中的 `file` 一致）。
+- **切勿把插件 Release 发布到软件仓库 `dawn-zeta/MultiPublish`**：软件更新解析该仓库的 Atom 订阅，非 `v*` 插件 tag 会被旧版更新逻辑误判。
 - `version` 需与插件 JSON 内的 `version` 完全一致；`id` 与 `file`（大小写不敏感）在索引内唯一；`file` 必须是安全的 `.json` 文件名。索引允许内置平台 id，但内置平台 id 对应的远程插件文件必须使用 v2 清单格式。
-- `sha256` 按插件 JSON 文件**原始字节（UTF-8 文本）**计算（可用 `sha256sum example-video.json` 或 `Get-FileHash -Algorithm SHA256`），客户端下载后逐个比对。
+- `sha256` 按插件 JSON 文件**原始字节（UTF-8 文本）**计算（可用 `sha256sum example-video.json` 或 `Get-FileHash -Algorithm SHA256`），客户端读取后逐个比对。
 - `engine` 为内核版本范围，需与当前内核 `2.0.0` 兼容（例如 `^2.0.0`），否则该插件在检查结果中标记为跳过。
 
-### 检查与更新行为
+### 检查、更新与导入行为
 
-- 在「添加账号」弹窗的插件管理区点击 **检查插件更新**：读取最新插件 Release 并展示每个插件的 `update` / `up-to-date` / `skipped` 状态、已安装版本与最新版本、更新说明；发现可更新时可点 **更新全部** 或单插件 **更新**。
-- 更新流程：下载插件 JSON → 校验 SHA-256、v1/v2 schema、id/版本一致、内核兼容（内置平台必须为 v2 清单）→ 备份旧文件到用户数据目录 `plugin-backups/`（文件名 `插件id-旧版本-时间戳.json`）→ 原子写入并重载插件 → 确认新版本加载成功 → 记录到用户数据目录根部的 `plugin-update-state.json`（记录 id、文件、版本、sha256、tag、时间）。
-- 任一步失败（下载、哈希、schema、重载、写状态等）都会自动恢复旧版插件并重载，界面显示失败原因；不会留下半更新状态。
-- **跳过规则**：本地未安装、内核不兼容、文件缺失、本地内容与上次更新记录不一致（被手动修改过）的插件默认跳过；未被更新通道跟踪的同 id 插件文件默认跳过以免误覆盖，唯一例外是内容与海外预设（`OVERSEAS_PRESET_PLUGINS`）或内置平台 v2 基础清单（`BUILTIN_PLUGIN_PRESETS`）默认序列化文本（`JSON.stringify(preset, null, 2) + "\n"`）完全一致的预设文件。
+- 在「添加账号」弹窗的插件管理区选择插件库后点击 **检查插件更新**：读取当前来源的最新索引并展示每个插件的 `available`（可导入）/ `update`（可更新）/ `up-to-date`（已是最新）/ `skipped`（跳过）状态、已安装版本与最新版本、更新说明；结果标题会显示来源名称。发现可更新时可点 **更新全部** 或单插件 **更新**；发现可导入时可点 **导入全部** 或单插件 **导入**。
+- 如果官方插件库尚未创建/未公开（订阅地址返回 404），或仓库里还没有 tag 以 `plugins-` 开头的正式 Release，会提示“插件仓库尚未创建或尚未发布插件版本”，并引导先在 GitHub 创建公开仓库、发布包含 `index.json` 与插件 JSON 的正式 Release；Release 缺少 `index.json` 时会明确提示缺少索引文件。
+- **导入流程**：读取插件 JSON → 校验 SHA-256、v1/v2 schema、id/版本一致、内核兼容（内置平台必须为 v2 清单）→ 若目标文件名已存在则自动改名为 `文件名-2.json` 等避免覆盖 → 原子写入新文件并重载插件 → 确认重载后加载到同 id 与版本 → 写入更新记录（含 `sourceId`）。任一步失败会删除刚写入的新文件并重载恢复，不会留下半导入状态，也不会覆盖已有插件文件。
+- **更新流程**：下载插件 JSON → 执行同样的内容校验 → 备份旧文件到用户数据目录 `plugin-backups/`（文件名 `插件id-旧版本-时间戳.json`）→ 原子写入并重载插件 → 确认新版本加载成功 → 写入记录到用户数据目录根部的 `plugin-update-state.json`（记录 id、文件、版本、sha256、tag、时间与 `sourceId`）。任一步失败都会自动恢复旧版插件并重载。
+- **来源隔离**：更新记录保存来源 `sourceId`（旧记录缺失时视为官方 `official`）。在来源 A 检查已由来源 B 安装的插件时，该插件显示为跳过（原因 `other-source`），不会用其他来源的文件覆盖；只有同来源的插件才会参与更新。
+- **跳过规则**：内核不兼容、同来源下文件缺失、本地内容与上次更新记录不一致（被手动修改过）的插件默认跳过；未被更新通道跟踪的同 id 插件默认跳过以免误覆盖，唯一例外是内容与海外预设（`OVERSEAS_PRESET_PLUGINS`）或内置平台 v2 基础清单（`BUILTIN_PLUGIN_PRESETS`）默认序列化文本（`JSON.stringify(preset, null, 2) + "\n"`）完全一致的预设文件。
+- 更新记录中的 `tag` 对 GitHub 来源为 Release tag，对 Git 来源为 `git:<提交短哈希>`，对本地来源为 `local`。
+- 正在导入的插件会显示 loading 状态；导入完成后界面会刷新插件列表并重新检查当前来源，状态直接反映最新安装结果。
 - 更新状态文件 `plugin-update-state.json` 放在用户数据目录根部而不是 `plugins/` 下，避免被当作插件加载。
 
 ## 排查与限制

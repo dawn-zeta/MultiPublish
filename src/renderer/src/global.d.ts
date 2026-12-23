@@ -5,6 +5,8 @@ import type {
   AppUpdateProgress,
   BrowserBounds,
   ContentType,
+  PluginSourceInfo,
+  PluginSourceInput,
   PluginUpdateCheckResult,
   PluginUpdateRunResult,
   PublishDraft,
@@ -82,8 +84,21 @@ declare global {
       saveBuiltinPlugin(id: string, text: string): Promise<PluginActionResult>;
       resetBuiltinPlugin(id: string): Promise<PluginActionResult>;
       exportBuiltinPlugin(id: string): Promise<PluginActionResult>;
-      checkPluginUpdates(): Promise<PluginUpdateCheckResult>;
-      updateRemotePlugins(ids?: string[]): Promise<PluginUpdateRunResult>;
+      checkPluginUpdates(
+        sourceId?: string,
+      ): Promise<PluginUpdateCheckResult>;
+      updateRemotePlugins(
+        ids?: string[],
+        sourceId?: string,
+      ): Promise<PluginUpdateRunResult>;
+      importPluginsFromSource(
+        sourceId?: string,
+        ids?: string[],
+      ): Promise<PluginUpdateRunResult>;
+      listPluginSources(): Promise<PluginSourceInfo[]>;
+      addPluginSource(input: PluginSourceInput): Promise<PluginSourceInfo>;
+      removePluginSource(id: string): Promise<void>;
+      pickPluginSourceDir(): Promise<string | null>;
       checkUpdate(): Promise<UpdateCheckResult>;
       installUpdate(url: string): Promise<AppUpdateInstallResult>;
       cancelUpdate(): Promise<void>;

@@ -26,6 +26,28 @@ export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+export class PluginFetchError extends Error {
+  readonly status?: number;
+  readonly url?: string;
+
+  constructor(
+    message: string,
+    options: { status?: number; url?: string } = {},
+  ) {
+    super(message);
+    this.name = "PluginFetchError";
+    this.status = options.status;
+    this.url = options.url;
+  }
+}
+
+export class PluginReleaseNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PluginReleaseNotFoundError";
+  }
+}
+
 export interface ParsedPluginRelease {
   tag: string;
   assetsBaseUrl: string;
@@ -131,7 +153,7 @@ export function parsePluginReleaseFeed(
       publishedAt: entry.updated || undefined,
     };
   }
-  throw new Error(
+  throw new PluginReleaseNotFoundError(
     `插件仓库还没有发布正式插件 Release（tag 需以 ${PLUGIN_UPDATE_TAG_PREFIX} 开头）`,
   );
 }

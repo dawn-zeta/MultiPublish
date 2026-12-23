@@ -2,24 +2,29 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { builtinPlatformIds } from "../shared/platforms.ts";
 import type {
+  PluginSourceInfo,
   PluginUpdateCheckItem,
   PluginUpdateCheckResult,
   PluginUpdateItemResult,
   PluginUpdateRunResult,
-} from "../shared/types";
+} from "../shared/types.ts";
 import { parsePluginText } from "./plugin-config.ts";
 import { ALL_PRESET_PLUGINS, type PluginPreset } from "./plugin-presets.ts";
 import { PLUGIN_ENGINE_VERSION, satisfiesEngineRange } from "./plugin-schema.ts";
 import {
-  parsePluginIndex,
-  parsePluginReleaseFeed,
-  pluginUpdateAssetUrl,
-  pluginUpdateFeedUrl,
+  loadGithubPluginSource,
+  type LoadedPluginSource,
+  type PluginSourceLoadResult,
+} from "./plugin-source-loaders.ts";
+import {
+  OFFICIAL_PLUGIN_SOURCE_ID,
+  officialPluginSource,
+  type PluginSourceStore,
+} from "./plugin-sources.ts";
+import {
   PLUGIN_UPDATE_REPO,
   sha256Hex,
-  type ParsedPluginRelease,
   type PluginIndexEntry,
-  type PluginReleaseIndex,
 } from "./plugin-update.ts";
 import { compareVersions } from "./update-checker.ts";
 
@@ -48,6 +53,10 @@ export interface PluginUpdateDeps {
   feedUrl?: string;
   currentEngineVersion?: string;
   presets?: PluginPreset[];
+  sourceStore?: PluginSourceStore;
+  loadSource?: (
+    source: PluginSourceInfo,
+  ) => Promise<PluginSourceLoadResult>;
 }
 
 interface PluginUpdateRecord {
@@ -57,6 +66,7 @@ interface PluginUpdateRecord {
   sha256: string;
   tag: string;
   updatedAt: string;
+  sourceId: string;
 }
 
 interface PluginUpdateState {
@@ -64,19 +74,35 @@ interface PluginUpdateState {
   records: PluginUpdateRecord[];
 }
 
-interface RemoteIndex {
-  release: ParsedPluginRelease;
-  index: PluginReleaseIndex;
-}
-
 interface CheckInspection {
   items: PluginUpdateCheckItem[];
   entriesById: Map<string, PluginIndexEntry>;
 }
 
+interface LoadedSource {
+  source: PluginSourceInfo;
+  library: LoadedPluginSource;
+}
+
+type LoadedSourceOutcome =
+  | ({ ok: true } & LoadedSource)
+  | {
+      ok: false;
+      source?: PluginSourceInfo;
+      error: string;
+      unavailable?: boolean;
+    };
+
 export interface PluginUpdateService {
-  checkUpdates(): Promise<PluginUpdateCheckResult>;
-  updatePlugins(ids?: string[]): Promise<PluginUpdateRunResult>;
+  checkUpdates(sourceId?: string): Promise<PluginUpdateCheckResult>;
+  updatePlugins(
+    ids?: string[],
+    sourceId?: string,
+  ): Promise<PluginUpdateRunResult>;
+  importPlugins(
+    ids?: string[],
+    sourceId?: string,
+  ): Promise<PluginUpdateRunResult>;
 }
 
 function errorMessage(error: unknown): string {
@@ -134,6 +160,10 @@ async function readState(stateFile: string): Promise<PluginUpdateState> {
         sha256: record.sha256,
         tag: record.tag,
         updatedAt: record.updatedAt,
+        sourceId:
+          typeof record.sourceId === "string" && record.sourceId.trim()
+            ? record.sourceId.trim()
+            : OFFICIAL_PLUGIN_SOURCE_ID,
       });
     }
     return { schemaVersion: 1, records };
@@ -189,6 +219,31 @@ async function writePluginAtomic(
   }
 }
 
+async function writeNewPluginAtomic(
+  target: string,
+  text: string,
+): Promise<void> {
+  const temp = target + ".tmp";
+  try {
+    await fs.writeFile(temp, text, "utf8");
+    try {
+      await fs.rename(temp, target);
+    } catch {
+      try {
+        await fs.writeFile(target, text, "utf8");
+        await fs.rm(temp, { force: true });
+      } catch (error) {
+        await fs.rm(target, { force: true }).catch(() => undefined);
+        await fs.rm(temp, { force: true }).catch(() => undefined);
+        throw error;
+      }
+    }
+  } catch (error) {
+    await fs.rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 async function createBackup(
   backupDir: string,
   id: string,
@@ -234,6 +289,13 @@ function localPluginsById(
   return map;
 }
 
+function loadedPluginById(
+  snapshot: PluginUpdateSnapshot,
+  id: string,
+): LocalPluginInfo | undefined {
+  return localPluginsById(snapshot).get(id);
+}
+
 function requestedIdMessage(
   id: string,
   item: PluginUpdateCheckItem | undefined,
@@ -244,6 +306,13 @@ function requestedIdMessage(
       ok: false,
       status: "skipped",
       message: "插件索引中没有该插件",
+    };
+  if (item.status === "available")
+    return {
+      id,
+      ok: false,
+      status: "skipped",
+      message: "插件尚未安装，请使用导入功能",
     };
   if (item.status === "up-to-date")
     return {
@@ -260,38 +329,145 @@ function requestedIdMessage(
   };
 }
 
+function importRequestedMessage(
+  id: string,
+  item: PluginUpdateCheckItem | undefined,
+): PluginUpdateItemResult {
+  if (!item)
+    return {
+      id,
+      ok: false,
+      status: "skipped",
+      message: "插件索引中没有该插件",
+    };
+  if (item.status === "up-to-date")
+    return {
+      id,
+      ok: true,
+      status: "skipped",
+      message: `插件已安装且已是最新版本（${item.latestVersion}）`,
+    };
+  if (item.status === "update")
+    return {
+      id,
+      ok: false,
+      status: "skipped",
+      message: `插件已安装（${item.installedVersion ? "v" + item.installedVersion : "当前版本"}），请使用更新功能`,
+    };
+  return {
+    id,
+    ok: false,
+    status: "skipped",
+    message: item.skipMessage ?? "该插件当前不可导入",
+  };
+}
+
+function validateLibraryPluginText(
+  entry: PluginIndexEntry,
+  text: string,
+  currentEngine: string,
+): void {
+  const actualSha = sha256Hex(text);
+  if (actualSha !== entry.sha256) {
+    throw new Error(
+      `SHA-256 校验失败（期望 ${entry.sha256.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…）`,
+    );
+  }
+  const parsed = parsePluginText(text, builtinPlatformIds);
+  if (!parsed.ok) throw new Error("插件文件校验失败：" + parsed.error);
+  if (builtinPlatformIds.has(entry.id) && parsed.plugin.schemaVersion !== 2) {
+    throw new Error("内置平台插件必须使用 v2 清单格式");
+  }
+  if (parsed.plugin.id !== entry.id) {
+    throw new Error(
+      `插件 id 不一致（索引 ${entry.id}，文件 ${parsed.plugin.id}）`,
+    );
+  }
+  if (!parsed.plugin.version || parsed.plugin.version !== entry.version) {
+    throw new Error(
+      `插件版本不一致（索引 ${entry.version}，文件 ${parsed.plugin.version ?? "未声明"}）`,
+    );
+  }
+  if (!satisfiesEngineRange(entry.engine, currentEngine)) {
+    throw new Error(`插件与当前内核不兼容（需要 ${entry.engine}）`);
+  }
+}
+
+async function uniqueImportFileName(
+  pluginDir: string,
+  desired: string,
+): Promise<string> {
+  const stem = desired.slice(0, -5);
+  let candidate = desired;
+  let index = 2;
+  while (await isFile(path.join(pluginDir, candidate))) {
+    candidate = `${stem}-${index}.json`;
+    index++;
+  }
+  return candidate;
+}
+
 export function createPluginUpdateService(
   deps: PluginUpdateDeps,
 ): PluginUpdateService {
   const now = () => deps.now?.() ?? new Date();
   const currentEngine = deps.currentEngineVersion ?? PLUGIN_ENGINE_VERSION;
+  const officialRepo = deps.repo ?? PLUGIN_UPDATE_REPO;
 
-  async function fetchRemote(): Promise<
-    { ok: true; remote: RemoteIndex } | { ok: false; error: string }
-  > {
-    const repo = deps.repo ?? PLUGIN_UPDATE_REPO;
-    const feedUrl = deps.feedUrl ?? pluginUpdateFeedUrl(repo);
+  async function resolveSource(sourceId?: string): Promise<PluginSourceInfo> {
+    const requested =
+      typeof sourceId === "string" ? sourceId.trim() : "";
+    if (deps.sourceStore) {
+      const id = requested || OFFICIAL_PLUGIN_SOURCE_ID;
+      const source = await deps.sourceStore.get(id);
+      if (!source) throw new Error("插件库不存在：" + id);
+      return source;
+    }
+    if (requested && requested !== OFFICIAL_PLUGIN_SOURCE_ID)
+      throw new Error("插件库不存在：" + requested);
+    return officialPluginSource(officialRepo);
+  }
+
+  async function loadLibrary(
+    source: PluginSourceInfo,
+  ): Promise<PluginSourceLoadResult> {
+    if (deps.loadSource) return deps.loadSource(source);
+    if (source.type === "github") {
+      return loadGithubPluginSource(source, {
+        fetchText: deps.fetchText,
+        officialRepo,
+        officialFeedUrl: deps.feedUrl,
+      });
+    }
+    return {
+      ok: false,
+      error: `当前服务未配置「${source.name}」的插件库加载器`,
+    };
+  }
+
+  async function obtainSource(sourceId?: string): Promise<LoadedSourceOutcome> {
+    let source: PluginSourceInfo;
     try {
-      const xml = await deps.fetchText(feedUrl);
-      const release = parsePluginReleaseFeed(xml, repo);
-      const indexUrl = pluginUpdateAssetUrl(
-        release.assetsBaseUrl,
-        "index.json",
-      );
-      const indexText = await deps.fetchText(indexUrl);
-      const parsed = parsePluginIndex(indexText);
-      if (!parsed.ok)
-        return {
-          ok: false,
-          error: "插件索引校验失败：" + parsed.error,
-        };
-      return { ok: true, remote: { release, index: parsed.index } };
+      source = await resolveSource(sourceId);
     } catch (error) {
       return { ok: false, error: errorMessage(error) };
     }
+    const loaded = await loadLibrary(source);
+    if (!loaded.ok) {
+      return {
+        ok: false,
+        source,
+        error: loaded.error,
+        unavailable: loaded.unavailable,
+      };
+    }
+    return { ok: true, source, library: loaded.library };
   }
 
-  async function inspect(remote: RemoteIndex): Promise<CheckInspection> {
+  async function inspect(
+    source: PluginSourceInfo,
+    library: LoadedPluginSource,
+  ): Promise<CheckInspection> {
     const snapshot = deps.getSnapshot();
     const infoById = localPluginsById(snapshot);
     const state = await readState(deps.stateFile);
@@ -301,7 +477,7 @@ export function createPluginUpdateService(
     const presetTexts = presetTextMap(deps.presets ?? ALL_PRESET_PLUGINS);
     const items: PluginUpdateCheckItem[] = [];
     const entriesById = new Map<string, PluginIndexEntry>();
-    for (const entry of remote.index.plugins) {
+    for (const entry of library.index.plugins) {
       entriesById.set(entry.id, entry);
       const installed = infoById.get(entry.id);
       const base: PluginUpdateCheckItem = {
@@ -312,23 +488,26 @@ export function createPluginUpdateService(
         engine: entry.engine,
       };
       if (entry.notes) base.notes = entry.notes;
-      if (installed) {
-        base.installedFile = installed.file;
-        base.installedVersion = installed.version ?? "";
-      }
       if (!installed) {
-        items.push({
-          ...base,
-          skipReason: "not-installed",
-          skipMessage: "本地未安装该插件",
-        });
+        items.push({ ...base, status: "available" });
         continue;
       }
+      base.installedFile = installed.file;
+      base.installedVersion = installed.version ?? "";
       if (!satisfiesEngineRange(entry.engine, currentEngine)) {
         items.push({
           ...base,
           skipReason: "engine",
           skipMessage: `需要内核 ${entry.engine}，当前内核 ${currentEngine}`,
+        });
+        continue;
+      }
+      const record = recordById.get(entry.id);
+      if (record && record.sourceId !== source.id) {
+        items.push({
+          ...base,
+          skipReason: "other-source",
+          skipMessage: `该插件来自其他插件库（${record.sourceId}），已跳过覆盖`,
         });
         continue;
       }
@@ -354,7 +533,6 @@ export function createPluginUpdateService(
         continue;
       }
       const localHash = sha256Hex(localText);
-      const record = recordById.get(entry.id);
       if (record) {
         if (record.file === installed.file && record.sha256 === localHash) {
           items.push({ ...base, status: "update" });
@@ -397,27 +575,58 @@ export function createPluginUpdateService(
     }
   }
 
-  async function checkUpdates(): Promise<PluginUpdateCheckResult> {
+  async function removeImported(targetPath: string): Promise<void> {
+    try {
+      await fs.rm(targetPath, { force: true });
+    } catch {
+      // 清理失败时尽量保持现状
+    }
+    try {
+      await deps.reload();
+    } catch {
+      // 重载失败忽略
+    }
+  }
+
+  async function checkUpdates(
+    sourceId?: string,
+  ): Promise<PluginUpdateCheckResult> {
     const checkedAt = now().toISOString();
-    const remote = await fetchRemote();
-    if (!remote.ok) {
-      return {
+    const outcome = await obtainSource(sourceId);
+    if (!outcome.ok) {
+      const base = {
         ok: false,
+        sourceId: outcome.source?.id,
+        sourceName: outcome.source?.name,
         checkedAt,
         currentEngineVersion: currentEngine,
         items: [],
         updates: 0,
-        message: "检查插件更新失败：" + remote.error,
-        error: remote.error,
+      };
+      if (outcome.unavailable) {
+        return {
+          ...base,
+          unavailable: true,
+          message: outcome.error,
+          error: outcome.error,
+        };
+      }
+      return {
+        ...base,
+        message: "检查插件更新失败：" + outcome.error,
+        error: outcome.error,
       };
     }
+    const { source, library } = outcome;
     let inspection: CheckInspection;
     try {
-      inspection = await inspect(remote.remote);
+      inspection = await inspect(source, library);
     } catch (error) {
       const reason = errorMessage(error);
       return {
         ok: false,
+        sourceId: source.id,
+        sourceName: source.name,
         checkedAt,
         currentEngineVersion: currentEngine,
         items: [],
@@ -429,36 +638,53 @@ export function createPluginUpdateService(
     const updates = inspection.items.filter(
       (item) => item.status === "update",
     ).length;
+    const available = inspection.items.filter(
+      (item) => item.status === "available",
+    ).length;
+    const parts: string[] = [];
+    if (updates) parts.push(`发现 ${updates} 个插件可更新`);
+    if (available) parts.push(`发现 ${available} 个插件可导入`);
     return {
       ok: true,
-      tag: remote.remote.release.tag,
-      releaseUrl: remote.remote.release.releaseUrl,
-      publishedAt: remote.remote.release.publishedAt,
+      sourceId: source.id,
+      sourceName: source.name,
+      tag: library.tag,
+      releaseUrl: library.releaseUrl,
+      publishedAt: library.publishedAt,
       checkedAt,
       currentEngineVersion: currentEngine,
       items: inspection.items,
       updates,
-      message: updates ? `发现 ${updates} 个插件可更新` : "未发现可更新的插件",
+      message: parts.length ? parts.join("，") : "未发现可更新的插件",
     };
   }
 
-  async function updatePlugins(ids?: string[]): Promise<PluginUpdateRunResult> {
+  async function updatePlugins(
+    ids?: string[],
+    sourceId?: string,
+  ): Promise<PluginUpdateRunResult> {
     const checkedAt = now().toISOString();
-    const remote = await fetchRemote();
-    if (!remote.ok) {
+    const outcome = await obtainSource(sourceId);
+    if (!outcome.ok) {
       return {
         ok: false,
+        sourceId: outcome.source?.id,
+        unavailable: outcome.unavailable,
         checkedAt,
-        message: "更新插件失败：" + remote.error,
+        message: outcome.unavailable
+          ? outcome.error
+          : "更新插件失败：" + outcome.error,
         items: [],
       };
     }
+    const { source, library } = outcome;
     let inspection: CheckInspection;
     try {
-      inspection = await inspect(remote.remote);
+      inspection = await inspect(source, library);
     } catch (error) {
       return {
         ok: false,
+        sourceId: source.id,
         checkedAt,
         message: "更新插件失败：" + errorMessage(error),
         items: [],
@@ -486,7 +712,6 @@ export function createPluginUpdateService(
     const state = await readState(deps.stateFile);
     const snapshot = deps.getSnapshot();
     const infoById = localPluginsById(snapshot);
-    const release = remote.remote.release;
     for (const target of targets) {
       const entry = inspection.entriesById.get(target.id);
       if (!entry) {
@@ -512,42 +737,9 @@ export function createPluginUpdateService(
       }
       const fromVersion = installed.version ?? "";
       try {
-        const downloadUrl = pluginUpdateAssetUrl(
-          release.assetsBaseUrl,
-          entry.file,
-        );
-        const text = await deps.fetchText(downloadUrl);
+        const text = await library.readPlugin(entry);
         const actualSha = sha256Hex(text);
-        if (actualSha !== entry.sha256) {
-          throw new Error(
-            `SHA-256 校验失败（期望 ${entry.sha256.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…）`,
-          );
-        }
-        const parsed = parsePluginText(text, builtinPlatformIds);
-        if (!parsed.ok)
-          throw new Error("插件文件校验失败：" + parsed.error);
-        if (
-          builtinPlatformIds.has(entry.id) &&
-          parsed.plugin.schemaVersion !== 2
-        ) {
-          throw new Error("内置平台插件必须使用 v2 清单格式");
-        }
-        if (parsed.plugin.id !== entry.id) {
-          throw new Error(
-            `插件 id 不一致（索引 ${entry.id}，文件 ${parsed.plugin.id}）`,
-          );
-        }
-        if (
-          !parsed.plugin.version ||
-          parsed.plugin.version !== entry.version
-        ) {
-          throw new Error(
-            `插件版本不一致（索引 ${entry.version}，文件 ${parsed.plugin.version ?? "未声明"}）`,
-          );
-        }
-        if (!satisfiesEngineRange(entry.engine, currentEngine)) {
-          throw new Error(`插件与当前内核不兼容（需要 ${entry.engine}）`);
-        }
+        validateLibraryPluginText(entry, text, currentEngine);
         const targetPath = path.join(deps.pluginDir, installed.file);
         let oldText: string;
         try {
@@ -572,9 +764,7 @@ export function createPluginUpdateService(
             "重载插件失败，已恢复旧版：" + errorMessage(error),
           );
         }
-        const loaded = [...reloaded.plugins, ...(reloaded.builtins ?? [])].find(
-          (plugin) => plugin.id === entry.id,
-        );
+        const loaded = loadedPluginById(reloaded, entry.id);
         if (
           !loaded ||
           loaded.file !== installed.file ||
@@ -588,8 +778,9 @@ export function createPluginUpdateService(
           file: installed.file,
           version: entry.version,
           sha256: actualSha,
-          tag: release.tag,
+          tag: library.revision,
           updatedAt: now().toISOString(),
+          sourceId: source.id,
         };
         const nextState: PluginUpdateState = {
           schemaVersion: 1,
@@ -646,12 +837,182 @@ export function createPluginUpdateService(
     else message = "没有可更新的插件";
     return {
       ok,
-      tag: release.tag,
+      sourceId: source.id,
+      tag: library.tag,
       checkedAt,
       message,
       items: results,
     };
   }
 
-  return { checkUpdates, updatePlugins };
+  async function importPlugins(
+    ids?: string[],
+    sourceId?: string,
+  ): Promise<PluginUpdateRunResult> {
+    const checkedAt = now().toISOString();
+    const outcome = await obtainSource(sourceId);
+    if (!outcome.ok) {
+      return {
+        ok: false,
+        sourceId: outcome.source?.id,
+        unavailable: outcome.unavailable,
+        checkedAt,
+        message: outcome.unavailable
+          ? outcome.error
+          : "导入插件失败：" + outcome.error,
+        items: [],
+        imported: 0,
+      };
+    }
+    const { source, library } = outcome;
+    let inspection: CheckInspection;
+    try {
+      inspection = await inspect(source, library);
+    } catch (error) {
+      return {
+        ok: false,
+        sourceId: source.id,
+        checkedAt,
+        message: "导入插件失败：" + errorMessage(error),
+        items: [],
+        imported: 0,
+      };
+    }
+    const requested =
+      ids && ids.length
+        ? Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)))
+        : undefined;
+    const targets = inspection.items.filter(
+      (item) =>
+        item.status === "available" &&
+        (!requested || requested.includes(item.id)),
+    );
+    const results: PluginUpdateItemResult[] = [];
+    if (requested) {
+      for (const id of requested) {
+        if (targets.some((target) => target.id === id)) continue;
+        results.push(
+          importRequestedMessage(
+            id,
+            inspection.items.find((item) => item.id === id),
+          ),
+        );
+      }
+    }
+    const state = await readState(deps.stateFile);
+    await fs.mkdir(deps.pluginDir, { recursive: true }).catch(() => undefined);
+    for (const target of targets) {
+      const entry = inspection.entriesById.get(target.id);
+      if (!entry) {
+        results.push({
+          id: target.id,
+          ok: false,
+          status: "failed",
+          message: "插件索引中没有该插件",
+        });
+        continue;
+      }
+      try {
+        if (localPluginsById(deps.getSnapshot()).has(entry.id)) {
+          throw new Error("本地已安装同 id 插件，已跳过导入");
+        }
+        const text = await library.readPlugin(entry);
+        const actualSha = sha256Hex(text);
+        validateLibraryPluginText(entry, text, currentEngine);
+        const fileName = await uniqueImportFileName(
+          deps.pluginDir,
+          entry.file,
+        );
+        const targetPath = path.join(deps.pluginDir, fileName);
+        await writeNewPluginAtomic(targetPath, text);
+        let reloaded: PluginUpdateSnapshot;
+        try {
+          reloaded = await deps.reload();
+        } catch (error) {
+          await removeImported(targetPath);
+          throw new Error(
+            "重载插件失败，已移除导入文件：" + errorMessage(error),
+          );
+        }
+        const loaded = loadedPluginById(reloaded, entry.id);
+        if (
+          !loaded ||
+          loaded.file !== fileName ||
+          loaded.version !== entry.version
+        ) {
+          await removeImported(targetPath);
+          throw new Error("重载后未加载到该插件，已移除导入文件");
+        }
+        const nextRecord: PluginUpdateRecord = {
+          id: entry.id,
+          file: fileName,
+          version: entry.version,
+          sha256: actualSha,
+          tag: library.revision,
+          updatedAt: now().toISOString(),
+          sourceId: source.id,
+        };
+        const nextState: PluginUpdateState = {
+          schemaVersion: 1,
+          records: [
+            ...state.records.filter((record) => record.id !== entry.id),
+            nextRecord,
+          ],
+        };
+        try {
+          await writeStateAtomic(deps.stateFile, nextState);
+        } catch (error) {
+          await removeImported(targetPath);
+          throw new Error(
+            "写入导入记录失败，已移除导入文件：" + errorMessage(error),
+          );
+        }
+        state.records = nextState.records;
+        results.push({
+          id: entry.id,
+          ok: true,
+          status: "imported",
+          toVersion: entry.version,
+          message: `已导入插件文件：${fileName}（来源：${source.name}）`,
+        });
+      } catch (error) {
+        results.push({
+          id: entry.id,
+          ok: false,
+          status: "failed",
+          toVersion: entry.version,
+          message: errorMessage(error),
+        });
+      }
+    }
+    const imported = results.filter(
+      (item) => item.status === "imported",
+    ).length;
+    const failed = results.filter((item) => item.status === "failed").length;
+    const skipped = results.filter(
+      (item) => item.status === "skipped",
+    ).length;
+    const ok = !results.some((item) => !item.ok);
+    let message: string;
+    if (failed)
+      message =
+        `插件导入完成：成功 ${imported} 个，失败 ${failed} 个` +
+        (skipped ? `，跳过 ${skipped} 个` : "");
+    else if (imported)
+      message =
+        `已导入 ${imported} 个插件` +
+        (skipped ? `，跳过 ${skipped} 个` : "");
+    else message = "没有可导入的插件";
+    return {
+      ok,
+      sourceId: source.id,
+      tag: library.tag,
+      checkedAt,
+      message,
+      items: results,
+      imported,
+    };
+  }
+
+  return { checkUpdates, updatePlugins, importPlugins };
 }

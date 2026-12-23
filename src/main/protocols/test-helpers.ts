@@ -205,6 +205,7 @@ export interface TestServiceOptions {
   publishConcurrency?: () => number;
   withoutBrowserHost?: boolean;
   extractVideoCover?: (videoPath: string) => Promise<{ path: string; dataUrl: string }>;
+  pluginSourcesFile?: string;
   version?: string;
 }
 
@@ -237,6 +238,7 @@ export function createTestService(
     fetchImpl,
     userDataDir: "/fake/user-data",
     pluginDir: "/fake/plugins",
+    pluginSourcesFile: options.pluginSourcesFile,
     getPageVersions: async () => {
       throw new Error("未在测试中配置 getPageVersions");
     },

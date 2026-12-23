@@ -13,6 +13,7 @@ import {
   Menu,
   Modal,
   Progress,
+  Select,
   Space,
   Table,
   Tag,
@@ -44,6 +45,9 @@ import type {
   Platform,
   PublishDraft,
   PublishTask,
+  PluginSourceInfo,
+  PluginSourceInput,
+  PluginSourceType,
   PluginUpdateCheckResult,
   PluginUpdateRunResult,
   UpdateCheckSuccess,
@@ -84,6 +88,8 @@ const statusColor = {
   logged_in: "#20b26b",
   logged_out: "#ff4d4f",
 };
+const pluginSourceTypeLabel = (type: PluginSourceType): string =>
+  type === "github" ? "GitHub 仓库" : type === "git" ? "Git 仓库" : "本地目录";
 function Main() {
   const { notification } = AntApp.useApp();
   const [data, setData] = useState(empty),
@@ -107,6 +113,17 @@ function Main() {
     [pluginUpdateChecking, setPluginUpdateChecking] = useState(false),
     [pluginUpdateRunning, setPluginUpdateRunning] = useState(false),
     [pluginUpdatingIds, setPluginUpdatingIds] = useState<string[]>([]),
+    [pluginImporting, setPluginImporting] = useState(false),
+    [pluginImportingIds, setPluginImportingIds] = useState<string[]>([]),
+    [pluginSources, setPluginSources] = useState<PluginSourceInfo[]>([]),
+    [activeSourceId, setActiveSourceId] = useState("official"),
+    [pluginSourceAdding, setPluginSourceAdding] = useState(false),
+    [pluginSourceType, setPluginSourceType] =
+      useState<PluginSourceType>("github"),
+    [pluginSourceName, setPluginSourceName] = useState(""),
+    [pluginSourceLocation, setPluginSourceLocation] = useState(""),
+    [pluginSourceMessage, setPluginSourceMessage] = useState(""),
+    [removeSourceId, setRemoveSourceId] = useState<string | null>(null),
     [editFile, setEditFile] = useState<string | null>(null),
     [editBuiltinId, setEditBuiltinId] = useState<string | null>(null),
     [editText, setEditText] = useState(""),
@@ -137,6 +154,12 @@ function Main() {
   );
   const getPlatform = (id: string): PlatformDefinition =>
     platformMap[id] ?? fallbackPlatform(id);
+  const activePluginSource =
+    pluginSources.find((source) => source.id === activeSourceId) ??
+    pluginSources[0];
+  const availablePluginCount = (pluginUpdateCheck?.items ?? []).filter(
+    (item) => item.status === "available",
+  ).length;
   const syncPlugins = (snapshot: PluginSnapshot) => {
     setPlatformList(snapshot.platforms);
     setPluginDir(snapshot.dir);
@@ -154,19 +177,127 @@ function Main() {
     setPasteMessage("");
     setRemoveFile(null);
     setResetBuiltinId(null);
+    setPluginSourceAdding(false);
+    setPluginSourceMessage("");
+    setPluginSourceName("");
+    setPluginSourceLocation("");
+    setRemoveSourceId(null);
   };
   const refreshPlugins = async () => {
     syncPlugins(await window.multiPublish.getPlugins());
   };
+  const refreshPluginSources = async (preferredId?: string) => {
+    const sources = await window.multiPublish.listPluginSources();
+    setPluginSources(sources);
+    setActiveSourceId((current) => {
+      const target = preferredId ?? current;
+      return sources.some((source) => source.id === target)
+        ? target
+        : sources[0]?.id ?? "official";
+    });
+    return sources;
+  };
+  const selectPluginSource = (id: string) => {
+    if (
+      pluginUpdateChecking ||
+      pluginUpdateRunning ||
+      pluginImporting ||
+      pluginBusy
+    )
+      return;
+    setActiveSourceId(id);
+    setPluginUpdateCheck(null);
+    setPluginUpdateRun(null);
+    setPluginSourceAdding(false);
+    setPluginSourceMessage("");
+  };
+  const openAddPluginSource = () => {
+    setPluginSourceAdding(true);
+    setPluginSourceType("github");
+    setPluginSourceName("");
+    setPluginSourceLocation("");
+    setPluginSourceMessage("");
+  };
+  const pickPluginSourceDir = async () => {
+    try {
+      const dir = await window.multiPublish.pickPluginSourceDir();
+      if (!dir) return;
+      setPluginSourceType("local");
+      setPluginSourceLocation(dir);
+      setPluginSourceMessage("");
+    } catch (error) {
+      message.error("选择本地插件库目录失败：" + errorText(error));
+    }
+  };
+  const addPluginSource = async () => {
+    if (pluginBusy) return;
+    const location = pluginSourceLocation.trim();
+    if (!location) {
+      setPluginSourceMessage("请填写插件库地址或目录");
+      return;
+    }
+    setPluginBusy(true);
+    try {
+      const input: PluginSourceInput = {
+        type: pluginSourceType,
+        location,
+        name: pluginSourceName.trim() || undefined,
+      };
+      const source = await window.multiPublish.addPluginSource(input);
+      await refreshPluginSources(source.id);
+      setPluginUpdateCheck(null);
+      setPluginUpdateRun(null);
+      setPluginSourceAdding(false);
+      setPluginSourceName("");
+      setPluginSourceLocation("");
+      setPluginSourceMessage("");
+      message.success(`已添加插件库：${source.name}`);
+    } catch (error) {
+      const text = errorText(error);
+      setPluginSourceMessage(text);
+      message.error(text);
+    } finally {
+      setPluginBusy(false);
+    }
+  };
+  const confirmRemovePluginSource = async () => {
+    const id = removeSourceId;
+    if (!id || pluginBusy) return;
+    setPluginBusy(true);
+    try {
+      await window.multiPublish.removePluginSource(id);
+      setRemoveSourceId(null);
+      const sources = await refreshPluginSources();
+      if (activeSourceId === id || !sources.some((s) => s.id === activeSourceId)) {
+        setActiveSourceId(sources[0]?.id ?? "official");
+        setPluginUpdateCheck(null);
+        setPluginUpdateRun(null);
+      }
+      message.success("已移除插件库配置，已安装的插件不受影响");
+    } catch (error) {
+      setRemoveSourceId(null);
+      message.error("移除插件库失败：" + errorText(error));
+    } finally {
+      setPluginBusy(false);
+    }
+  };
   const checkPluginUpdates = async () => {
-    if (pluginUpdateChecking || pluginUpdateRunning) return;
+    if (
+      pluginUpdateChecking ||
+      pluginUpdateRunning ||
+      pluginImporting ||
+      pluginBusy
+    )
+      return;
     setPluginUpdateChecking(true);
     try {
-      const result = await window.multiPublish.checkPluginUpdates();
+      const result = await window.multiPublish.checkPluginUpdates(activeSourceId);
       setPluginUpdateCheck(result);
       if (result.ok) {
         if (result.updates > 0) message.success(result.message);
         else message.info(result.message);
+      } else if (result.unavailable) {
+        message.warning(result.message);
       } else {
         message.error(result.message);
       }
@@ -177,7 +308,8 @@ function Main() {
     }
   };
   const runPluginUpdate = async (ids?: string[]) => {
-    if (pluginUpdateRunning || pluginUpdateChecking) return;
+    if (pluginUpdateRunning || pluginUpdateChecking || pluginImporting) return;
+    const sourceId = pluginUpdateCheck?.sourceId ?? activeSourceId;
     const targets =
       ids && ids.length
         ? ids
@@ -191,13 +323,16 @@ function Main() {
     setPluginUpdateRunning(true);
     setPluginUpdatingIds(targets);
     try {
-      const result = await window.multiPublish.updateRemotePlugins(ids);
+      const result = await window.multiPublish.updateRemotePlugins(
+        ids,
+        sourceId,
+      );
       setPluginUpdateRun(result);
       if (result.ok) message.success(result.message);
       else message.warning(result.message);
       await refreshPlugins();
       try {
-        const checked = await window.multiPublish.checkPluginUpdates();
+        const checked = await window.multiPublish.checkPluginUpdates(sourceId);
         setPluginUpdateCheck(checked);
       } catch {
         // 更新完成后刷新检查结果失败时保留现有状态
@@ -207,6 +342,43 @@ function Main() {
     } finally {
       setPluginUpdateRunning(false);
       setPluginUpdatingIds([]);
+    }
+  };
+  const runPluginImport = async (ids?: string[]) => {
+    if (pluginImporting || pluginUpdateRunning || pluginUpdateChecking) return;
+    const sourceId = pluginUpdateCheck?.sourceId ?? activeSourceId;
+    const targets =
+      ids && ids.length
+        ? ids
+        : (pluginUpdateCheck?.items ?? [])
+            .filter((item) => item.status === "available")
+            .map((item) => item.id);
+    if (!targets.length) {
+      message.info("没有可导入的插件");
+      return;
+    }
+    setPluginImporting(true);
+    setPluginImportingIds(targets);
+    try {
+      const result = await window.multiPublish.importPluginsFromSource(
+        sourceId,
+        ids,
+      );
+      setPluginUpdateRun(result);
+      if (result.ok) message.success(result.message);
+      else message.warning(result.message);
+      await refreshPlugins();
+      try {
+        const checked = await window.multiPublish.checkPluginUpdates(sourceId);
+        setPluginUpdateCheck(checked);
+      } catch {
+        // 导入完成后刷新检查结果失败时保留现有状态
+      }
+    } catch (error) {
+      message.error("导入插件失败：" + errorText(error));
+    } finally {
+      setPluginImporting(false);
+      setPluginImportingIds([]);
     }
   };
   const startEditPlugin = async (file: string) => {
@@ -505,6 +677,17 @@ function Main() {
     window.multiPublish
       .getPlugins()
       .then(syncPlugins)
+      .catch(() => undefined);
+    window.multiPublish
+      .listPluginSources()
+      .then((sources) => {
+        setPluginSources(sources);
+        setActiveSourceId((current) =>
+          sources.some((source) => source.id === current)
+            ? current
+            : sources[0]?.id ?? "official",
+        );
+      })
       .catch(() => undefined);
     return window.multiPublish.onDataChanged(refresh);
   }, []);
@@ -938,7 +1121,7 @@ function Main() {
                 size="small"
                 icon={<ReloadOutlined />}
                 loading={pluginUpdateChecking}
-                disabled={pluginBusy || pluginUpdateRunning}
+                disabled={pluginBusy || pluginUpdateRunning || pluginImporting}
                 onClick={() => checkPluginUpdates()}
               >
                 检查插件更新
@@ -948,22 +1131,33 @@ function Main() {
                   size="small"
                   type="primary"
                   loading={pluginUpdateRunning}
-                  disabled={pluginBusy || pluginUpdateChecking}
+                  disabled={pluginBusy || pluginUpdateChecking || pluginImporting}
                   onClick={() => runPluginUpdate()}
                 >
                   更新全部（{pluginUpdateCheck.updates}）
                 </Button>
               )}
+              {availablePluginCount > 0 && (
+                <Button
+                  size="small"
+                  type="primary"
+                  loading={pluginImporting}
+                  disabled={pluginBusy || pluginUpdateChecking || pluginUpdateRunning}
+                  onClick={() => runPluginImport()}
+                >
+                  导入全部（{availablePluginCount}）
+                </Button>
+              )}
               <Button
                 size="small"
-                disabled={pluginBusy}
+                disabled={pluginBusy || pluginImporting}
                 onClick={importPluginFromFile}
               >
                 导入插件文件
               </Button>
               <Button
                 size="small"
-                disabled={pluginBusy}
+                disabled={pluginBusy || pluginImporting}
                 onClick={() => {
                   const open = !pasteOpen;
                   setPasteOpen(open);
@@ -985,15 +1179,183 @@ function Main() {
             {pluginErrors.length > 0
               ? `，${pluginErrors.length} 个文件未加载`
               : ""}
-            ；内置平台使用 v2 基础清单，均可编辑与导出，保存后立即生效；插件与内置平台均可从插件仓库在线检查并更新
+            ；内置平台使用 v2 基础清单，均可编辑与导出，保存后立即生效；可从官方插件库或自建 GitHub / Git / 本地插件库检查更新并导入未安装插件
           </Typography.Text>
+          <div className="plugin-source-bar">
+            <div className="plugin-source-row">
+              <Space size={8} wrap>
+                <Typography.Text strong>插件库</Typography.Text>
+                {pluginSources.length > 0 ? (
+                  <Select
+                    size="small"
+                    className="plugin-source-select"
+                    value={activePluginSource?.id ?? activeSourceId}
+                    disabled={
+                      pluginBusy ||
+                      pluginUpdateChecking ||
+                      pluginUpdateRunning ||
+                      pluginImporting
+                    }
+                    options={pluginSources.map((source) => ({
+                      value: source.id,
+                      label: `${source.name}（${pluginSourceTypeLabel(source.type)}）`,
+                    }))}
+                    onChange={selectPluginSource}
+                  />
+                ) : (
+                  <Typography.Text type="secondary" className="plugin-row-sub">
+                    正在加载插件库…
+                  </Typography.Text>
+                )}
+                <Button
+                  size="small"
+                  disabled={
+                    pluginBusy ||
+                    pluginUpdateChecking ||
+                    pluginUpdateRunning ||
+                    pluginImporting
+                  }
+                  onClick={openAddPluginSource}
+                >
+                  添加插件库
+                </Button>
+                {activePluginSource && !activePluginSource.builtin && (
+                  <Button
+                    size="small"
+                    danger
+                    disabled={
+                      pluginBusy ||
+                      pluginUpdateChecking ||
+                      pluginUpdateRunning ||
+                      pluginImporting
+                    }
+                    onClick={() => setRemoveSourceId(activePluginSource.id)}
+                  >
+                    移除插件库
+                  </Button>
+                )}
+              </Space>
+              {activePluginSource && (
+                <Typography.Text
+                  type="secondary"
+                  className="plugin-row-sub plugin-source-location"
+                >
+                  {pluginSourceTypeLabel(activePluginSource.type)}：
+                  {activePluginSource.location}
+                  {activePluginSource.builtin ? "（官方内置）" : ""}
+                </Typography.Text>
+              )}
+            </div>
+            {pluginSourceAdding && (
+              <div className="plugin-source-editor">
+                <div className="plugin-source-fields">
+                  <Space size={8} wrap>
+                    <Select
+                      size="small"
+                      className="plugin-source-type"
+                      value={pluginSourceType}
+                      disabled={pluginBusy}
+                      onChange={(value) => {
+                        setPluginSourceType(value);
+                        setPluginSourceMessage("");
+                      }}
+                      options={[
+                        { value: "github", label: "GitHub 仓库" },
+                        { value: "git", label: "Git 仓库" },
+                        { value: "local", label: "本地目录" },
+                      ]}
+                    />
+                    <Input
+                      size="small"
+                      className="plugin-source-name"
+                      placeholder="名称（可选）"
+                      value={pluginSourceName}
+                      disabled={pluginBusy}
+                      onChange={(e) => setPluginSourceName(e.target.value)}
+                    />
+                    <Input
+                      size="small"
+                      className="plugin-source-input"
+                      placeholder={
+                        pluginSourceType === "github"
+                          ? "owner/repo 或 https://github.com/owner/repo"
+                          : pluginSourceType === "git"
+                            ? "https://…、ssh://… 或 git@host:owner/repo.git"
+                            : "本地插件库目录的绝对路径"
+                      }
+                      value={pluginSourceLocation}
+                      disabled={pluginBusy}
+                      onChange={(e) => {
+                        setPluginSourceLocation(e.target.value);
+                        setPluginSourceMessage("");
+                      }}
+                    />
+                    {pluginSourceType === "local" && (
+                      <Button
+                        size="small"
+                        disabled={pluginBusy}
+                        onClick={pickPluginSourceDir}
+                      >
+                        选择目录
+                      </Button>
+                    )}
+                  </Space>
+                </div>
+                <Typography.Text type="secondary" className="plugin-row-sub">
+                  {pluginSourceType === "github"
+                    ? "GitHub 仓库按官方约定读取 tag 以 plugins- 开头的正式 Release（需上传 index.json 与插件 JSON）。"
+                    : pluginSourceType === "git"
+                      ? "Git 仓库会浅克隆到本地缓存并读取仓库根目录 index.json，凭据请使用系统 Git 凭据管理器，不要写进地址。"
+                      : "本地目录包含 index.json 时严格按索引读取；没有索引时会扫描目录内声明了 version 的合法插件 JSON。"}
+                </Typography.Text>
+                {pluginSourceMessage && (
+                  <Typography.Text
+                    type="danger"
+                    className="plugin-inline-message"
+                  >
+                    {pluginSourceMessage}
+                  </Typography.Text>
+                )}
+                <div className="plugin-editor-actions">
+                  <Button
+                    size="small"
+                    disabled={pluginBusy}
+                    onClick={() => {
+                      setPluginSourceAdding(false);
+                      setPluginSourceMessage("");
+                    }}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={pluginBusy}
+                    disabled={!pluginSourceLocation.trim()}
+                    onClick={addPluginSource}
+                  >
+                    添加
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
           {pluginUpdateCheck && (
             <div className="plugin-update-panel">
               <div className="plugin-update-head">
                 <Space size={8} wrap>
-                  <Typography.Text strong>插件更新</Typography.Text>
+                  <Typography.Text strong>插件库检查结果</Typography.Text>
+                  {pluginUpdateCheck.sourceName && (
+                    <Tag color="geekblue">{pluginUpdateCheck.sourceName}</Tag>
+                  )}
                   <Typography.Text
-                    type={pluginUpdateCheck.ok ? "secondary" : "danger"}
+                    type={
+                      pluginUpdateCheck.ok
+                        ? "secondary"
+                        : pluginUpdateCheck.unavailable
+                          ? "warning"
+                          : "danger"
+                    }
                     className="plugin-update-message"
                   >
                     {pluginUpdateCheck.message}
@@ -1047,6 +1409,9 @@ function Main() {
                             {item.status === "update" && (
                               <Tag color="orange">可更新</Tag>
                             )}
+                            {item.status === "available" && (
+                              <Tag color="blue">可导入</Tag>
+                            )}
                             {item.status === "up-to-date" && (
                               <Tag color="green">已是最新</Tag>
                             )}
@@ -1060,7 +1425,9 @@ function Main() {
                           >
                             {item.installedVersion
                               ? `已安装 v${item.installedVersion} → 最新 v${item.latestVersion}`
-                              : `最新 v${item.latestVersion}`}
+                              : item.status === "available"
+                                ? `未安装 · 插件库版本 v${item.latestVersion}`
+                                : `最新 v${item.latestVersion}`}
                             {` · 需要内核 ${item.engine}`}
                             {item.installedFile ? ` · 文件 ${item.installedFile}` : ""}
                           </Typography.Text>
@@ -1089,11 +1456,31 @@ function Main() {
                             disabled={
                               pluginBusy ||
                               pluginUpdateChecking ||
+                              pluginImporting ||
                               (pluginUpdateRunning && !updating)
                             }
                             onClick={() => runPluginUpdate([item.id])}
                           >
                             {updating ? "更新中" : "更新"}
+                          </Button>
+                        )}
+                        {item.status === "available" && (
+                          <Button
+                            size="small"
+                            type="primary"
+                            loading={pluginImportingIds.includes(item.id)}
+                            disabled={
+                              pluginBusy ||
+                              pluginUpdateChecking ||
+                              pluginUpdateRunning ||
+                              (pluginImporting &&
+                                !pluginImportingIds.includes(item.id))
+                            }
+                            onClick={() => runPluginImport([item.id])}
+                          >
+                            {pluginImportingIds.includes(item.id)
+                              ? "导入中"
+                              : "导入"}
                           </Button>
                         )}
                       </div>
@@ -1107,13 +1494,14 @@ function Main() {
                     type={pluginUpdateRun.ok ? "success" : "warning"}
                     className="plugin-update-run-title"
                   >
-                    上次更新结果：{pluginUpdateRun.message}
+                    上次结果：{pluginUpdateRun.message}
                   </Typography.Text>
                   {pluginUpdateRun.items.map((item, index) => (
                     <Typography.Text
                       key={item.id + "-" + index}
                       type={
-                        item.status === "updated"
+                        item.status === "updated" ||
+                        item.status === "imported"
                           ? "success"
                           : item.status === "failed"
                             ? "danger"
@@ -1124,9 +1512,11 @@ function Main() {
                       {item.id}：
                       {item.status === "updated"
                         ? "已更新"
-                        : item.status === "failed"
-                          ? "更新失败"
-                          : "已跳过"}
+                        : item.status === "imported"
+                          ? "已导入"
+                          : item.status === "failed"
+                            ? "失败"
+                            : "已跳过"}
                       {item.fromVersion || item.toVersion
                         ? `（${item.fromVersion ? "v" + item.fromVersion : "?"} → ${item.toVersion ? "v" + item.toVersion : "?"}）`
                         : ""}
@@ -1419,6 +1809,24 @@ function Main() {
               ? `配置文件「${info.file}」`
               : "配置文件";
             return `将把内置平台「${label}」的${file}恢复为软件内置的默认 v2 基础清单（publish.steps 为空，沿用内置发布引擎）；已创建的账号和任务不受影响。`;
+          })()}
+        </Typography.Text>
+      </Modal>
+      <Modal
+        title="移除插件库？"
+        open={removeSourceId !== null}
+        okText="移除"
+        cancelText="取消"
+        okButtonProps={{ danger: true, loading: pluginBusy }}
+        onCancel={() => setRemoveSourceId(null)}
+        onOk={confirmRemovePluginSource}
+      >
+        <Typography.Text>
+          {(() => {
+            const source = pluginSources.find(
+              (item) => item.id === removeSourceId,
+            );
+            return `将移除插件库「${source?.name ?? removeSourceId ?? ""}」的配置，不会删除已安装到本地的插件文件；从该插件库导入的插件之后将无法再检查更新。`;
           })()}
         </Typography.Text>
       </Modal>

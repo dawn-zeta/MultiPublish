@@ -15,7 +15,7 @@ import {
   type LocalPluginInfo,
   type PluginUpdateSnapshot,
 } from "./plugin-update-service.ts";
-import { sha256Hex } from "./plugin-update.ts";
+import { PluginFetchError, sha256Hex } from "./plugin-update.ts";
 
 const REMOTE_REPO = "dawn-zeta/MultiPublish-Plugins";
 
@@ -71,6 +71,7 @@ interface RemoteOptions {
   plugins: RemotePlugin[];
   feedTags?: string[];
   indexOverride?: string;
+  omitIndex?: boolean;
 }
 
 function buildRemote(options: RemoteOptions) {
@@ -95,15 +96,16 @@ function buildRemote(options: RemoteOptions) {
     `https://github.com/${REMOTE_REPO}/releases.atom`,
     `<?xml version="1.0"?><feed>${feedEntries}</feed>`,
   );
-  urls.set(
-    assetsBase + "index.json",
-    options.indexOverride ??
-      JSON.stringify({
-        schemaVersion: 1,
-        generatedAt: "2026-12-23T08:00:00Z",
-        plugins: entries,
-      }),
-  );
+  if (!options.omitIndex)
+    urls.set(
+      assetsBase + "index.json",
+      options.indexOverride ??
+        JSON.stringify({
+          schemaVersion: 1,
+          generatedAt: "2026-12-23T08:00:00Z",
+          plugins: entries,
+        }),
+    );
   for (const plugin of options.plugins) {
     urls.set(
       assetsBase + encodeURIComponent(plugin.file ?? `${plugin.id}.json`),
@@ -192,7 +194,11 @@ async function makeHarness(t: TestContext, options: HarnessOptions = {}) {
       requests.push(url);
       if (options.fetchError) throw new Error(options.fetchError);
       const text = remote?.urls.get(url);
-      if (text === undefined) throw new Error("资源不存在（404）：" + url);
+      if (text === undefined)
+        throw new PluginFetchError("资源不存在（404）：" + url, {
+          status: 404,
+          url,
+        });
       return text;
     },
     getSnapshot: () => withExtra(snapshot),
@@ -302,7 +308,7 @@ test("checkUpdates reports update, up-to-date and skipped reasons", async (t) =>
   assert.equal(result.tag, "plugins-2026.12.23");
   assert.equal(result.currentEngineVersion, "2.0.0");
   assert.equal(result.updates, 2);
-  assert.equal(result.message, "发现 2 个插件可更新");
+  assert.equal(result.message, "发现 2 个插件可更新，发现 1 个插件可导入");
   assert.match(result.releaseUrl ?? "", /releases\/tag\/plugins-2026\.12\.23$/);
   const byId = new Map(result.items.map((item) => [item.id, item]));
   assert.equal(byId.get("preset-a")?.status, "update");
@@ -315,7 +321,8 @@ test("checkUpdates reports update, up-to-date and skipped reasons", async (t) =>
   assert.equal(byId.get("untracked-d")?.skipReason, "untracked");
   assert.equal(byId.get("latest-e")?.status, "up-to-date");
   assert.equal(byId.get("engine-f")?.skipReason, "engine");
-  assert.equal(byId.get("uninstalled-g")?.skipReason, "not-installed");
+  assert.equal(byId.get("uninstalled-g")?.status, "available");
+  assert.equal(byId.get("uninstalled-g")?.skipReason, undefined);
   assert.equal(byId.get("missing-h")?.skipReason, "missing-file");
 });
 
@@ -811,13 +818,53 @@ test("checkUpdates and updatePlugins surface network, feed and index errors", as
     assert.deepEqual(updated.items, []);
   });
 
+  await t.test("plugin repository missing", async (st) => {
+    const h = await makeHarness(st);
+    const checked = await h.service.checkUpdates();
+    assert.equal(checked.ok, false);
+    assert.equal(checked.unavailable, true);
+    assert.match(checked.error ?? "", /插件仓库尚未创建或尚未发布插件版本/);
+    assert.match(checked.message, /插件仓库尚未创建或尚未发布插件版本/);
+    assert.match(checked.message, /dawn-zeta\/MultiPublish-Plugins/);
+    assert.match(checked.message, /plugins-/);
+    assert.match(checked.message, /index\.json/);
+    assert.doesNotMatch(checked.message, /检查插件更新失败/);
+    assert.equal(checked.updates, 0);
+    assert.deepEqual(checked.items, []);
+    const updated = await h.service.updatePlugins();
+    assert.equal(updated.ok, false);
+    assert.equal(updated.unavailable, true);
+    assert.equal(updated.message, checked.message);
+    assert.deepEqual(updated.items, []);
+  });
+
   await t.test("no stable plugin release", async (st) => {
     const h = await makeHarness(st, {
       remote: { plugins: [], feedTags: ["v0.2.0", "plugins-2026.12.24-beta"] },
     });
     const checked = await h.service.checkUpdates();
     assert.equal(checked.ok, false);
-    assert.match(checked.error ?? "", /plugins-/);
+    assert.equal(checked.unavailable, true);
+    assert.match(checked.error ?? "", /插件仓库尚未创建或尚未发布插件版本/);
+    assert.match(checked.message, /插件仓库尚未创建或尚未发布插件版本/);
+    assert.match(checked.message, /plugins-/);
+    assert.doesNotMatch(checked.message, /检查插件更新失败/);
+    const updated = await h.service.updatePlugins();
+    assert.equal(updated.ok, false);
+    assert.equal(updated.unavailable, true);
+    assert.equal(updated.message, checked.message);
+  });
+
+  await t.test("plugin release missing index.json", async (st) => {
+    const h = await makeHarness(st, {
+      remote: { plugins: [], omitIndex: true },
+    });
+    const checked = await h.service.checkUpdates();
+    assert.equal(checked.ok, false);
+    assert.equal(checked.unavailable, undefined);
+    assert.match(checked.message, /缺少索引文件 index\.json/);
+    assert.match(checked.message, /plugins-2026\.12\.23/);
+    assert.match(checked.message, /index\.json 与各插件 JSON 文件/);
   });
 
   await t.test("invalid index", async (st) => {

@@ -9,6 +9,7 @@ import type {
   BrowserBounds,
   ContentType,
   LoginStatus,
+  PluginSourceInfo,
   PluginUpdateCheckResult,
   PluginUpdateRunResult,
   PublishDraft,
@@ -22,7 +23,13 @@ import type {
   PluginInfo,
   PluginSnapshot,
 } from "./plugin-registry.ts";
-import { PLUGIN_UPDATE_REPO, pluginUpdateFeedUrl } from "./plugin-update.ts";
+import {
+  PLUGIN_UPDATE_REPO,
+  PluginFetchError,
+  pluginUpdateFeedUrl,
+} from "./plugin-update.ts";
+import { createPluginSourceLoader } from "./plugin-source-loaders.ts";
+import { createPluginSourceStore } from "./plugin-sources.ts";
 import {
   createPluginUpdateService,
   type PluginUpdateSnapshot,
@@ -104,6 +111,7 @@ export interface AppServiceDeps {
   fetchImpl: FetchLike;
   userDataDir: string;
   pluginDir: string;
+  pluginSourcesFile?: string;
   getPageVersions: () => Promise<PageVersionReport>;
   checkPageVersions: () => Promise<PageVersionReport>;
   extractVideoCover: (videoPath: string) => Promise<{ path: string; dataUrl: string }>;
@@ -647,16 +655,98 @@ export class AppService {
     };
   }
 
-  private createPluginUpdater() {
+  private pluginUpdateRepo(): string {
     const configuredRepo = (
       this.env.MULTIPUBLISH_PLUGIN_REPO || PLUGIN_UPDATE_REPO
     ).trim();
-    const repo = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(configuredRepo)
+    return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(configuredRepo)
       ? configuredRepo
       : PLUGIN_UPDATE_REPO;
+  }
+
+  private createPluginSourceStore() {
+    return createPluginSourceStore({
+      file:
+        this.deps.pluginSourcesFile ??
+        path.join(this.deps.userDataDir, "plugin-sources.json"),
+      officialRepo: this.pluginUpdateRepo(),
+      now: this.now,
+    });
+  }
+
+  private createPluginFetchText(currentVersion: string) {
+    return async (url: string) => {
+      const userAgent = "MultiPublish/" + currentVersion;
+      const timeoutMs = 20000;
+      let timer: NodeJS.Timeout | undefined;
+      const request = (async () => {
+        const response = await this.deps.fetchImpl(url, {
+          headers: {
+            Accept:
+              "application/json, application/atom+xml, text/plain;q=0.9, */*;q=0.8",
+            "User-Agent": userAgent,
+          },
+        });
+        if (!response.ok) {
+          if (response.status === 404)
+            throw new PluginFetchError(
+              "资源不存在（404），请确认插件 Release 已包含对应资产",
+              { status: 404, url },
+            );
+          throw new PluginFetchError(
+            `GitHub 返回状态码 ${response.status}，请稍后重试`,
+            { status: response.status, url },
+          );
+        }
+        return response.text();
+      })();
+      request.catch(() => undefined);
+      try {
+        return await Promise.race([
+          request,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    `下载插件资源超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络后重试`,
+                  ),
+                ),
+              timeoutMs,
+            );
+          }),
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+      } catch (error) {
+        if (error instanceof PluginFetchError) throw error;
+        let message = errorText(error);
+        if (
+          /ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_TIMED_OUT|ERR_INTERNET_DISCONNECTED|ERR_PROXY/i.test(
+            message,
+          )
+        )
+          message =
+            "无法连接 GitHub（" + message + "），请检查网络后重试";
+        throw new Error(message);
+      }
+    };
+  }
+
+  private createPluginUpdater() {
+    const repo = this.pluginUpdateRepo();
     const feedUrl =
       this.env.MULTIPUBLISH_PLUGIN_FEED_URL || pluginUpdateFeedUrl(repo);
     const currentVersion = this.deps.getVersion();
+    const fetchText = this.createPluginFetchText(currentVersion);
+    const sourceStore = this.createPluginSourceStore();
+    const loadSource = createPluginSourceLoader({
+      fetchText,
+      officialRepo: repo,
+      officialFeedUrl:
+        this.env.MULTIPUBLISH_PLUGIN_FEED_URL || undefined,
+      gitCacheDir: path.join(this.deps.userDataDir, "plugin-source-cache"),
+    });
     return createPluginUpdateService({
       pluginDir: this.deps.pluginDir,
       stateFile: path.join(this.deps.userDataDir, "plugin-update-state.json"),
@@ -664,59 +754,9 @@ export class AppService {
       repo,
       feedUrl,
       now: this.now,
-      fetchText: async (url: string) => {
-        const userAgent = "MultiPublish/" + currentVersion;
-        const timeoutMs = 20000;
-        let timer: NodeJS.Timeout | undefined;
-        const request = (async () => {
-          const response = await this.deps.fetchImpl(url, {
-            headers: {
-              Accept:
-                "application/json, application/atom+xml, text/plain;q=0.9, */*;q=0.8",
-              "User-Agent": userAgent,
-            },
-          });
-          if (!response.ok) {
-            if (response.status === 404)
-              throw new Error(
-                "资源不存在（404），请确认插件 Release 已包含对应资产",
-              );
-            throw new Error(
-              `GitHub 返回状态码 ${response.status}，请稍后重试`,
-            );
-          }
-          return response.text();
-        })();
-        request.catch(() => undefined);
-        try {
-          return await Promise.race([
-            request,
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(
-                () =>
-                  reject(
-                    new Error(
-                      `下载插件资源超时（${Math.round(timeoutMs / 1000)} 秒），请检查网络后重试`,
-                    ),
-                  ),
-                timeoutMs,
-              );
-            }),
-          ]).finally(() => {
-            if (timer) clearTimeout(timer);
-          });
-        } catch (error) {
-          let message = errorText(error);
-          if (
-            /ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_TIMED_OUT|ERR_INTERNET_DISCONNECTED|ERR_PROXY/i.test(
-              message,
-            )
-          )
-            message =
-              "无法连接 GitHub（" + message + "），请检查网络后重试";
-          throw new Error(message);
-        }
-      },
+      fetchText,
+      sourceStore,
+      loadSource,
       getSnapshot: () => this.toUpdateSnapshot(this.deps.plugins.getSnapshot()),
       reload: async () => {
         await this.deps.plugins.reload();
@@ -725,13 +765,30 @@ export class AppService {
     });
   }
 
-  async checkPluginUpdates(): Promise<PluginUpdateCheckResult> {
+  listPluginSources(): Promise<PluginSourceInfo[]> {
+    return this.createPluginSourceStore().list();
+  }
+
+  addPluginSource(input: unknown): Promise<PluginSourceInfo> {
+    return this.createPluginSourceStore().add(input);
+  }
+
+  async removePluginSource(id: unknown): Promise<void> {
+    await this.createPluginSourceStore().remove(String(id ?? ""));
+  }
+
+  async checkPluginUpdates(sourceId?: unknown): Promise<PluginUpdateCheckResult> {
+    const requestedSource =
+      typeof sourceId === "string" && sourceId.trim()
+        ? sourceId.trim()
+        : undefined;
     try {
-      return await this.createPluginUpdater().checkUpdates();
+      return await this.createPluginUpdater().checkUpdates(requestedSource);
     } catch (error) {
       const reason = errorText(error);
       return {
         ok: false,
+        sourceId: requestedSource,
         checkedAt: this.nowIso(),
         currentEngineVersion: PLUGIN_ENGINE_VERSION,
         items: [],
@@ -742,18 +799,57 @@ export class AppService {
     }
   }
 
-  async updateRemotePlugins(ids?: unknown): Promise<PluginUpdateRunResult> {
+  async updateRemotePlugins(
+    ids?: unknown,
+    sourceId?: unknown,
+  ): Promise<PluginUpdateRunResult> {
     const cleanIds = Array.isArray(ids)
       ? ids.map((id) => String(id ?? "").trim()).filter(Boolean)
       : undefined;
+    const requestedSource =
+      typeof sourceId === "string" && sourceId.trim()
+        ? sourceId.trim()
+        : undefined;
     try {
-      return await this.createPluginUpdater().updatePlugins(cleanIds);
+      return await this.createPluginUpdater().updatePlugins(
+        cleanIds,
+        requestedSource,
+      );
     } catch (error) {
       return {
         ok: false,
+        sourceId: requestedSource,
         checkedAt: this.nowIso(),
         message: "更新插件失败：" + errorText(error),
         items: [],
+      };
+    }
+  }
+
+  async importPluginsFromSource(
+    sourceId?: unknown,
+    ids?: unknown,
+  ): Promise<PluginUpdateRunResult> {
+    const cleanIds = Array.isArray(ids)
+      ? ids.map((id) => String(id ?? "").trim()).filter(Boolean)
+      : undefined;
+    const requestedSource =
+      typeof sourceId === "string" && sourceId.trim()
+        ? sourceId.trim()
+        : undefined;
+    try {
+      return await this.createPluginUpdater().importPlugins(
+        cleanIds,
+        requestedSource,
+      );
+    } catch (error) {
+      return {
+        ok: false,
+        sourceId: requestedSource,
+        checkedAt: this.nowIso(),
+        message: "导入插件失败：" + errorText(error),
+        items: [],
+        imported: 0,
       };
     }
   }

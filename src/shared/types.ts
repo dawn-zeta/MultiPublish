@@ -107,17 +107,35 @@ export interface AppUpdateInstallResult {
   cancelled?: boolean;
 }
 
+export type PluginSourceType = "github" | "git" | "local";
+
+export interface PluginSourceInfo {
+  id: string;
+  name: string;
+  type: PluginSourceType;
+  /** GitHub 为 owner/repo，Git 为仓库地址，本地为绝对目录 */
+  location: string;
+  builtin?: boolean;
+  addedAt?: string;
+}
+
+export interface PluginSourceInput {
+  name?: string;
+  type: PluginSourceType;
+  location: string;
+}
+
 export type PluginUpdateSkipReason =
-  | "not-installed"
   | "engine"
   | "modified"
   | "untracked"
-  | "missing-file";
+  | "missing-file"
+  | "other-source";
 
 export interface PluginUpdateCheckItem {
   id: string;
   name: string;
-  status: "update" | "up-to-date" | "skipped";
+  status: "update" | "up-to-date" | "skipped" | "available";
   skipReason?: PluginUpdateSkipReason;
   skipMessage?: string;
   installedFile?: string;
@@ -129,6 +147,8 @@ export interface PluginUpdateCheckItem {
 
 export interface PluginUpdateCheckResult {
   ok: boolean;
+  sourceId?: string;
+  sourceName?: string;
   tag?: string;
   releaseUrl?: string;
   publishedAt?: string;
@@ -138,12 +158,14 @@ export interface PluginUpdateCheckResult {
   updates: number;
   message: string;
   error?: string;
+  /** 插件仓库尚未创建或尚未发布正式插件版本，属于可预期状态而非检查失败 */
+  unavailable?: boolean;
 }
 
 export interface PluginUpdateItemResult {
   id: string;
   ok: boolean;
-  status: "updated" | "failed" | "skipped";
+  status: "updated" | "imported" | "failed" | "skipped";
   message: string;
   fromVersion?: string;
   toVersion?: string;
@@ -151,8 +173,11 @@ export interface PluginUpdateItemResult {
 
 export interface PluginUpdateRunResult {
   ok: boolean;
+  sourceId?: string;
   tag?: string;
   checkedAt: string;
   message: string;
   items: PluginUpdateItemResult[];
+  unavailable?: boolean;
+  imported?: number;
 }

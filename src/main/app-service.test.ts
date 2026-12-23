@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import type { PublishDraft } from "../shared/types";
 import { PLUGIN_UPDATE_FEED_URL } from "./plugin-update.ts";
@@ -665,20 +668,19 @@ test("checkAppUpdate 错误文案与网络错误映射", async () => {
   );
 });
 
-test("checkPluginUpdates 与 updateRemotePlugins 包装发布资源错误", async () => {
+test("checkPluginUpdates 与 updateRemotePlugins 在插件仓库 404 时给出引导", async () => {
   const { service, fetchCalls } = createTestService({
     fetchImpl: async () => jsonResponse({}, { status: 404 }),
   });
   const check = await service.checkPluginUpdates();
   assert.equal(check.ok, false);
-  assert.equal(
-    check.error,
-    "资源不存在（404），请确认插件 Release 已包含对应资产",
-  );
-  assert.equal(
-    check.message,
-    "检查插件更新失败：资源不存在（404），请确认插件 Release 已包含对应资产",
-  );
+  assert.equal(check.unavailable, true);
+  assert.match(check.error ?? "", /插件仓库尚未创建或尚未发布插件版本/);
+  assert.match(check.message, /插件仓库尚未创建或尚未发布插件版本/);
+  assert.match(check.message, /dawn-zeta\/MultiPublish-Plugins/);
+  assert.match(check.message, /plugins-/);
+  assert.match(check.message, /index\.json/);
+  assert.doesNotMatch(check.message, /检查插件更新失败/);
   assert.deepEqual(check.items, []);
   assert.equal(check.updates, 0);
   assert.ok(check.currentEngineVersion);
@@ -687,10 +689,8 @@ test("checkPluginUpdates 与 updateRemotePlugins 包装发布资源错误", asyn
 
   const run = await service.updateRemotePlugins(["douyin", 1, " "]);
   assert.equal(run.ok, false);
-  assert.equal(
-    run.message,
-    "更新插件失败：资源不存在（404），请确认插件 Release 已包含对应资产",
-  );
+  assert.equal(run.unavailable, true);
+  assert.equal(run.message, check.message);
   assert.deepEqual(run.items, []);
   assert.equal(run.checkedAt, "2026-12-23T08:00:00.000Z");
 });
@@ -711,4 +711,49 @@ test("checkPluginUpdates 网络错误映射", async () => {
     check.message,
     "检查插件更新失败：无法连接 GitHub（net::ERR_CONNECTION_REFUSED），请检查网络后重试",
   );
+});
+
+test("插件库来源可持久化新增与移除，官方插件库始终保留", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "mp-plugin-sources-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sourcesFile = path.join(root, "plugin-sources.json");
+  const { service } = createTestService({ pluginSourcesFile: sourcesFile });
+  const initial = await service.listPluginSources();
+  assert.equal(initial.length, 1);
+  assert.equal(initial[0].id, "official");
+  assert.equal(initial[0].builtin, true);
+  assert.equal(initial[0].type, "github");
+
+  const added = await service.addPluginSource({
+    type: "github",
+    name: "我的仓库",
+    location: "https://github.com/demo/plugins",
+  });
+  assert.equal(added.name, "我的仓库");
+  assert.equal(added.location, "demo/plugins");
+  assert.equal(added.builtin, undefined);
+  const listed = await service.listPluginSources();
+  assert.deepEqual(
+    listed.map((source) => source.id),
+    ["official", added.id],
+  );
+  await assert.rejects(
+    service.addPluginSource({ type: "github", location: "demo/plugins" }),
+    /插件库已存在：我的仓库/,
+  );
+  await assert.rejects(
+    service.removePluginSource("official"),
+    /官方插件库不可移除/,
+  );
+
+  const persisted = await service.listPluginSources();
+  assert.equal(persisted.length, 2);
+  await service.removePluginSource(added.id);
+  assert.deepEqual(
+    (await service.listPluginSources()).map((source) => source.id),
+    ["official"],
+  );
+  const check = await service.checkPluginUpdates("missing-source");
+  assert.equal(check.ok, false);
+  assert.match(check.message, /插件库不存在：missing-source/);
 });
