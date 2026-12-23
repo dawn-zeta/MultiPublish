@@ -414,17 +414,15 @@ function Main() {
     const signature = report.changed
       .map((item) => {
         const observation = item.observation;
-        const markers = (observation?.markers ?? [])
-          .map((marker) => `${marker.expected}>${marker.observed}`)
-          .join(",");
-        return `${item.key}@${observation?.checkedAt ?? ""}:${markers}`;
+        const missing = (observation?.missingControls ?? []).join(",");
+        return `${item.key}@${observation?.checkedAt ?? ""}:${missing}`;
       })
       .join("|");
     if (signature === notifiedPageVersionRef.current) return;
     notifiedPageVersionRef.current = signature;
     notification.warning({
       key: "page-version-changed",
-      message: `检测到 ${report.changed.length} 个平台官方页面可能已改版`,
+      message: `检测到 ${report.changed.length} 个平台页面元素变化`,
       description: (
         <div className="page-version-notice">
           {report.changed.slice(0, 4).map((item) => (
@@ -451,13 +449,18 @@ function Main() {
         const unavailable = report.items.filter(
           (item) => item.observation?.status === "unavailable",
         ).length;
-        if (unavailable > 0)
+        const skipped = `未做元素验真 ${unavailable}`;
+        if (report.suspect.length)
           message.warning(
-            `检查完成：${report.items.length - unavailable} 个页面与基线一致，${unavailable} 个页面暂时无法检测`,
+            `验真完成：${report.suspect.length} 个页面首次未命中关键元素，已记为待确认（${skipped}）`,
+          );
+        else if (unavailable > 0)
+          message.warning(
+            `验真完成：${report.items.length - unavailable} 个页面元素一致，${skipped}`,
           );
         else
           message.success(
-            `检查完成：全部 ${report.items.length} 个页面与官方版号基线一致`,
+            `验真完成：全部 ${report.items.length} 个页面关键元素与基线一致`,
           );
       }
     } catch (error) {

@@ -14,6 +14,7 @@ import { getKeywords, getKeywordSource } from "./keywords.ts";
 import { attachWindowDiagnostics } from "./runtime-guard";
 import {
   checkPageVersions,
+  configurePageVersionWatch,
   getPageVersionReport,
 } from "./page-version-watch";
 import {
@@ -82,6 +83,8 @@ let browsers: BrowserManager | null = null;
 let appService: AppService | undefined;
 let bridgeServer: ProtocolBridgeServer | null = null;
 let quittingAfterSessionFlush = false;
+/** 自测期间没有主窗口，避免离屏窗口销毁后应用被 window-all-closed 提前退出 */
+let selfTestKeepAlive = false;
 const store = new JsonStore();
 const execFileAsync = promisify(execFile);
 const errorMessage = (error: unknown): string =>
@@ -606,6 +609,32 @@ async function runBilibiliDeclarationProbe() {
   }
   return true;
 }
+/**
+ * 页面验真自测：用真实账号会话跑一轮元素验真并写出报告后退出，
+ * 通过 MULTIPUBLISH_PAGE_VERSION_ONLY 限定平台，避免一次开太多离屏窗口。
+ */
+async function runPageVersionSelfTest() {
+  if (!process.env.MULTIPUBLISH_PAGE_VERSION_SELF_TEST) return false;
+  const reportPath =
+    process.env.MULTIPUBLISH_PAGE_VERSION_SELF_TEST_RESULT ||
+    path.join(app.getPath("temp"), "multipublish-page-version-self-test.json");
+  try {
+    selfTestKeepAlive = true;
+    configurePageVersionWatch({ listAccounts: () => store.get().accounts });
+    const report = await checkPageVersions();
+    await fs.writeFile(reportPath, JSON.stringify(report, null, 2), "utf8");
+    app.exit(0);
+  } catch (error) {
+    await fs.writeFile(
+      reportPath,
+      JSON.stringify({ ok: false, error: String(error) }, null, 2),
+      "utf8",
+    );
+    app.exit(2);
+  }
+  return true;
+}
+
 async function runViewRaceSelfTest() {
   if (!process.env.MULTIPUBLISH_VIEW_RACE_SELF_TEST) return false;
   const reportPath =
@@ -870,6 +899,7 @@ if (!singleInstanceLock) {
     if (await runInspectSelfTest()) return;
     if (await runBilibiliDeclarationProbe()) return;
     if (await runViewRaceSelfTest()) return;
+    if (await runPageVersionSelfTest()) return;
     const service = createAppService({
       store: {
         get: () => store.get(),
@@ -889,6 +919,16 @@ if (!singleInstanceLock) {
       logger: protocolKind ? protocolLog : (message) => console.warn(message),
     });
     appService = service;
+    // 页面验真要用账号自己的登录会话打开官方页面，因此需要账号列表与发布占用状态
+    configurePageVersionWatch({
+      listAccounts: () => service.listAccounts(),
+      hasActivePublish: () =>
+        service
+          .listTasks()
+          .some((task) =>
+            ["opening", "uploading", "publishing"].includes(task.status),
+          ),
+    });
     service.onDataChanged(() => {
       if (win && !win.isDestroyed()) win.webContents.send("data:changed");
     });
@@ -900,7 +940,7 @@ if (!singleInstanceLock) {
       if (BrowserWindow.getAllWindows().length === 0) createWindow(true);
     });
     if (!protocolKind) {
-      // 启动后后台抓取各平台官方页面版号并与适配基线比对，发现改版时提示界面
+      // 启动后用已登录账号的会话离屏打开官方页面，验关键元素是否还能定位
       setTimeout(() => {
         void checkPageVersions()
           .then((report) => {
@@ -915,6 +955,7 @@ if (!singleInstanceLock) {
   });
 }
 app.on("window-all-closed", () => {
+  if (selfTestKeepAlive) return;
   if (process.platform !== "darwin") app.quit();
 });
 app.on("before-quit", (event) => {
