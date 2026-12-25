@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import test from "node:test";
 import {
   createMcpServer,
@@ -498,6 +499,7 @@ test("写工具二次确认与账号、草稿、任务、插件操作", async ()
   const { client, host, store } = createMcpTestClient({
     data: seededData(),
   });
+  const videoPath = path.resolve("videos", "new.mp4");
 
   const added = toolJson<{
     ok: boolean;
@@ -568,7 +570,7 @@ test("写工具二次确认与账号、草稿、任务、插件操作", async ()
         name: "create_draft",
         arguments: {
           title: "缺少账号",
-          mediaPaths: ["C:\\videos\\new.mp4"],
+          mediaPaths: [videoPath],
           accountIds: ["acc-dy", "ghost"],
         },
       }),
@@ -593,7 +595,7 @@ test("写工具二次确认与账号、草稿、任务、插件操作", async ()
         title: "新视频",
         description: "新简介",
         topics: ["#话题", " 标签 "],
-        mediaPaths: ["C:\\videos\\new.mp4"],
+        mediaPaths: [videoPath],
         accountIds: ["acc-dy"],
       },
     }),
@@ -604,7 +606,7 @@ test("写工具二次确认与账号、草稿、任务、插件操作", async ()
   assert.equal(created.draft.type, "video");
   assert.equal(
     created.draft.coverPath,
-    "/fake/covers/" + "C:\\videos\\new.mp4".length + ".jpg",
+    "/fake/covers/" + videoPath.length + ".jpg",
   );
   assert.equal(created.tasks.length, 1);
   assert.equal(created.tasks[0].accountId, "acc-dy");

@@ -7,6 +7,7 @@ export interface FfmpegResolveOptions {
   importedPath?: string | null;
   cwd?: string;
   envPath?: string;
+  platform?: string;
   exists?: (candidate: string) => boolean;
 }
 
@@ -17,7 +18,7 @@ function unpacked(value: string) {
 export function ffmpegCandidates(options: FfmpegResolveOptions = {}) {
   const resourcesPath = options.resourcesPath ?? process.resourcesPath;
   const cwd = options.cwd ?? process.cwd();
-  const executable = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  const executable = (options.platform ?? process.platform) === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
   const candidates = [
     options.envPath,
     resourcesPath ? path.join(resourcesPath, 'ffmpeg', executable) : undefined,

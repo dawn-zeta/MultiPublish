@@ -60,6 +60,7 @@ test("reports update available and picks the setup installer asset", () => {
     release(),
     "0.1.67",
     new Date("2026-12-21T13:00:00Z"),
+    { platform: "win32", arch: "x64" },
   );
   assert.equal(result.ok, true);
   assert.equal(result.hasUpdate, true);
@@ -152,6 +153,7 @@ test("parses Atom feed release into update result", () => {
     ),
     "0.1.67",
     new Date("2026-12-21T13:00:00Z"),
+    { platform: "win32", arch: "x64" },
   );
   assert.equal(result.ok, true);
   assert.equal(result.hasUpdate, true);
